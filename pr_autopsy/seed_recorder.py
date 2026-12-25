@@ -36,6 +36,9 @@ target_names = set(cfg["target_names"])
 max_per_fn = int(cfg.get("max_per_fn", 5))
 runner = cfg.get("runner", "auto")
 
+src_dir = root_dir / "src"
+if src_dir.is_dir():
+    sys.path.insert(0, str(src_dir))
 sys.path.insert(0, str(root_dir))
 recorded = {}
 seen_keys = {}

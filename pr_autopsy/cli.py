@@ -23,8 +23,29 @@ app = typer.Typer(
 console = Console(width=120 if not sys.stdout.isatty() else None)
 
 
-def _project_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+def _package_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def _resolve_demo_fixture() -> tuple[Path, Path] | None:
+    """Locate bundled demo fixture inside wheel package or source tree."""
+    pkg = _package_dir()
+    candidates = [
+        (pkg / "_demo_fixture" / "before", pkg / "_demo_fixture" / "after"),
+        (pkg.parent / "examples" / "ai_pr_trap" / "before", pkg.parent / "examples" / "ai_pr_trap" / "after"),
+    ]
+    for bdir, adir in candidates:
+        if bdir.is_dir() and adir.is_dir():
+            return bdir, adir
+    return None
+
+
+def _default_demo_output_dir() -> Path:
+    """Use `.runtime` inside a repo checkout, or CWD `.pr-autopsy-demo` when installed as a wheel."""
+    repo_root = _package_dir().parent
+    if (repo_root / "pyproject.toml").is_file():
+        return repo_root / ".runtime"
+    return Path.cwd() / ".pr-autopsy-demo"
 
 
 @app.command()
@@ -62,27 +83,27 @@ def demo(
         False, "--fail-on-block", help="Exit with code 2 when verdict is BLOCK (for CI gates)."
     ),
 ) -> None:
-    """Run PR-Autopsy on the bundled `examples/ai_pr_trap` AI reward-hacking scenario."""
-    root = _project_root()
-    before_dir = root / "examples" / "ai_pr_trap" / "before"
-    after_dir = root / "examples" / "ai_pr_trap" / "after"
-    if not before_dir.exists() or not after_dir.exists():
-        console.print(f"[bold red]Demo fixture not found under {root / 'examples' / 'ai_pr_trap'}[/bold red]")
+    """Run PR-Autopsy on the bundled `ai_pr_trap` AI reward-hacking scenario."""
+    pair = _resolve_demo_fixture()
+    if pair is None:
+        console.print("[bold red]Bundled demo fixture not found.[/bold red]")
         raise typer.Exit(code=1)
+    before_dir, after_dir = pair
 
     report = inspect_directories(
         before_dir,
         after_dir,
         target_name="ai_pr_trap (demo)",
-        before_ref="examples/ai_pr_trap/before",
-        after_ref="examples/ai_pr_trap/after",
+        before_ref="ai_pr_trap/before",
+        after_ref="ai_pr_trap/after",
         harvest_tests=harvest_tests,
     )
     render_terminal_report(report, console=console)
 
-    default_html = html_out or (root / ".runtime" / "demo_behavior_diff_card.html")
-    default_sarif = sarif_out or (root / ".runtime" / "demo_report.sarif")
-    default_md = pr_comment_out or (root / ".runtime" / "demo_pr_comment.md")
+    out_dir = _default_demo_output_dir()
+    default_html = html_out or (out_dir / "demo_behavior_diff_card.html")
+    default_sarif = sarif_out or (out_dir / "demo_report.sarif")
+    default_md = pr_comment_out or (out_dir / "demo_pr_comment.md")
     write_html_report(report, default_html)
     write_sarif_report(report, default_sarif)
     write_pr_comment_markdown(report, default_md)
@@ -108,7 +129,16 @@ def inspect(
         None, "--repo", help="Path to a Git repository to compare two refs."
     ),
     base: str = typer.Option("HEAD~1", "--base", help="Base Git ref (when using --repo)."),
-    head: str = typer.Option("HEAD", "--head", help="Head Git ref (when using --repo)."),
+    head: str = typer.Option(
+        "HEAD",
+        "--head",
+        help="Head Git ref (or 'WORKTREE' to compare uncommitted working-tree edits against --base).",
+    ),
+    working_tree: bool = typer.Option(
+        False,
+        "--working-tree",
+        help="Shortcut for `--base HEAD --head WORKTREE` to interrogate uncommitted local edits.",
+    ),
     config: Optional[Path] = typer.Option(
         None, "--config", help="Optional explicit path to `.pr-autopsy.toml`."
     ),
@@ -151,8 +181,12 @@ def inspect(
         False, "--fail-on-block", help="Exit with code 2 when verdict is BLOCK."
     ),
 ) -> None:
-    """Interrogate either a before/after directory pair or two Git refs."""
+    """Interrogate either a before/after directory pair or two Git refs (or uncommitted working tree)."""
     ts_flag = False if no_ts_sandbox else None
+    if working_tree:
+        repo = repo or Path(".")
+        base = "HEAD" if base == "HEAD~1" else base
+        head = "WORKTREE"
     if repo is not None:
         report = inspect_git_repo(
             repo,

@@ -72,4 +72,8 @@ where = ["."]
 include = ["pr_autopsy*"]
 
 [tool.setuptools.package-data]
-pr_autopsy = ["_ts_sandbox_worker.mjs"]
+pr_autopsy = [
+    "_ts_sandbox_worker.mjs",
+    "_demo_fixture/before/*.py",
+    "_demo_fixture/after/*.py",
+]

@@ -68,6 +68,19 @@ function typeOfValue(val) {
   return typeof val;
 }
 
+function decodeSentinel(val) {
+  if (val && typeof val === "object" && !Array.isArray(val) && val.__js__ === "undefined") {
+    return undefined;
+  }
+  if (Array.isArray(val)) return val.map(decodeSentinel);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) out[k] = decodeSentinel(v);
+    return out;
+  }
+  return val;
+}
+
 async function main() {
   try {
     const raw = await readStdin();
@@ -102,7 +115,7 @@ async function main() {
 
     const outcomes = {};
     for (const c of cases) {
-      const callArgs = Array.isArray(c.args) ? structuredClone(c.args) : [];
+      const callArgs = Array.isArray(c.args) ? decodeSentinel(structuredClone(c.args)) : [];
       const t0 = performance.now();
       try {
         const res = await targetFn(...callArgs);

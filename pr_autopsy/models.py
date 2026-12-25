@@ -43,7 +43,7 @@ class ParameterSpec(BaseModel):
     has_default: bool = False
     default_value: Any = None
     default_repr: str | None = None
-    kind: Literal["positional", "kwonly", "vararg", "varkw"] = "positional"
+    kind: Literal["posonly", "positional", "kwonly", "vararg", "varkw"] = "positional"
 
 
 class FunctionSnapshot(BaseModel):
@@ -62,6 +62,7 @@ class FunctionSnapshot(BaseModel):
     is_method: bool = False
     is_staticmethod: bool = False
     is_classmethod: bool = False
+    is_property: bool = False
     is_nested: bool = False
     is_dataclass_method: bool = False
     decorators: list[str] = Field(default_factory=list)

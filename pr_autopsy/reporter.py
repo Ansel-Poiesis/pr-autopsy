@@ -440,6 +440,7 @@ def render_html_report(report: AutopsyReport) -> str:
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    max-width: 100%;
     padding: 6px 11px;
     border: 1px solid var(--line);
     border-radius: 6px;
@@ -448,6 +449,11 @@ def render_html_report(report: AutopsyReport) -> str:
     text-decoration: none;
     font-size: 14px;
     white-space: nowrap;
+    overflow: hidden;
+  }}
+  .jump-link .mono {{
+    overflow: hidden;
+    text-overflow: ellipsis;
   }}
   .jump-block {{ border-color: var(--block-border); background: var(--block-bg); color: var(--block); }}
   .jump-warn {{ border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }}
@@ -457,6 +463,8 @@ def render_html_report(report: AutopsyReport) -> str:
     border-radius: 10px;
     padding: 20px 22px;
     margin-bottom: 18px;
+    max-width: 100%;
+    overflow: hidden;
   }}
   .section-heading {{
     margin: 0 0 12px;
@@ -482,6 +490,7 @@ def render_html_report(report: AutopsyReport) -> str:
     font-size: 17px;
     line-height: 1.25;
     font-weight: 700;
+    overflow-wrap: anywhere;
   }}
   .meta-chip {{
     font-size: 13px;
@@ -490,7 +499,8 @@ def render_html_report(report: AutopsyReport) -> str:
     padding: 3px 8px;
     border-radius: 5px;
     border: 1px solid var(--line);
-    white-space: nowrap;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }}
   .symbol-stats {{
     display: flex;

@@ -214,13 +214,94 @@ def _ts_catch_is_hollow(catch_node: Any, src_bytes: bytes) -> bool:
     stmts = [c for c in body.children if c.type not in {"{", "}", "comment"}]
     if not stmts:
         return True
-    if len(stmts) == 1 and stmts[0].type == "return_statement":
-        ret_exprs = [c for c in stmts[0].children if c.type not in {"return", ";"}]
-        if not ret_exprs:
-            return True
-        tok = _node_text(ret_exprs[0], src_bytes).strip()
-        return tok in _HOLLOW_TOKENS
-    return False
+    hollow_vars: set[str] = set()
+    for stmt in stmts:
+        if stmt.type in {"lexical_declaration", "variable_declaration"}:
+            decls = [c for c in stmt.children if c.type == "variable_declarator"]
+            if not decls:
+                return False
+            for d in decls:
+                n_node = d.child_by_field_name("name")
+                v_node = d.child_by_field_name("value")
+                if n_node and v_node and _node_text(v_node, src_bytes).strip() in _HOLLOW_TOKENS:
+                    hollow_vars.add(_node_text(n_node, src_bytes).strip())
+                else:
+                    return False
+            continue
+        if stmt.type == "return_statement":
+            ret_exprs = [c for c in stmt.children if c.type not in {"return", ";"}]
+            if not ret_exprs:
+                continue
+            tok = _node_text(ret_exprs[0], src_bytes).strip()
+            if tok in _HOLLOW_TOKENS or tok in hollow_vars:
+                continue
+            return False
+        return False
+    return True
+
+
+def _ts_promise_hollow_catches(fn_node: Any, src_bytes: bytes) -> list[tuple[str, int]]:
+    """Detect Promise `.catch(() => null | undefined | 0 | false | '' | [] | {})` or `.catch(() => {})`."""
+    hits: list[tuple[str, int]] = []
+    for n in _walk_ts(fn_node):
+        if n.type != "call_expression":
+            continue
+        fn_n = n.child_by_field_name("function")
+        args_n = n.child_by_field_name("arguments")
+        if fn_n is None or args_n is None:
+            continue
+        fn_txt = _node_text(fn_n, src_bytes).strip()
+        if not fn_txt.endswith(".catch"):
+            continue
+        named_args = [c for c in args_n.named_children if c.type != "comment"]
+        if not named_args:
+            continue
+        cb = named_args[0]
+        if cb.type not in {"arrow_function", "function_expression", "function"}:
+            continue
+        body = cb.child_by_field_name("body")
+        if body is None:
+            continue
+        if body.type == "statement_block":
+            # Reuse hollow catch check via synthetic wrapper
+            stmts = [c for c in body.children if c.type not in {"{", "}", "comment"}]
+            is_hollow = not stmts or (
+                len(stmts) == 1
+                and stmts[0].type == "return_statement"
+                and (
+                    not [c for c in stmts[0].children if c.type not in {"return", ";"}]
+                    or _node_text([c for c in stmts[0].children if c.type not in {"return", ";"}][0], src_bytes).strip()
+                    in _HOLLOW_TOKENS
+                )
+            )
+            if is_hollow:
+                hits.append((_node_text(n, src_bytes).strip()[:140], n.start_point[0] + 1))
+        else:
+            if _node_text(body, src_bytes).strip() in _HOLLOW_TOKENS:
+                hits.append((_node_text(n, src_bytes).strip()[:140], n.start_point[0] + 1))
+    return hits
+
+
+def _ts_nullish_and_or_exprs(fn_node: Any, src_bytes: bytes) -> list[tuple[str, str, str, str, int]]:
+    out: list[tuple[str, str, str, str, int]] = []
+    for n in _walk_ts(fn_node):
+        if n.type == "binary_expression":
+            left = n.child_by_field_name("left")
+            right = n.child_by_field_name("right")
+            op = n.child_by_field_name("operator")
+            if left and right and op:
+                op_txt = _node_text(op, src_bytes).strip()
+                if op_txt in {"??", "||"}:
+                    out.append(
+                        (
+                            _node_text(left, src_bytes).strip(),
+                            _node_text(right, src_bytes).strip(),
+                            op_txt,
+                            _node_text(n, src_bytes).strip(),
+                            n.start_point[0] + 1,
+                        )
+                    )
+    return out
 
 
 def _ts_binary_comparisons(fn_node: Any, src_bytes: bytes) -> list[tuple[str, str, str, str, int]]:
@@ -493,7 +574,34 @@ def _analyze_ts_function_pair(
                 )
             )
 
-    # 2. PA004: Explicit null/undefined check degraded into `!x`
+    # 1b. PA001: Promise `.catch(() => null | 0 | {})`
+    b_pcatches = Counter(
+        txt for txt, _ in (_ts_promise_hollow_catches(b_node, b_bytes) if b_node is not None and b_bytes is not None else [])
+    )
+    for txt, ln in _ts_promise_hollow_catches(a_node, a_bytes):
+        if b_pcatches[txt] > 0:
+            b_pcatches[txt] -= 1
+            continue
+        if not _in_scope(ln):
+            continue
+        signals.append(
+            CheatSignal(
+                rule_id="PA001",
+                category="swallowed_exception",
+                severity="high",
+                weight=26,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=ln,
+                language=lang,
+                summary=f"Promise `.catch()` silently swallows rejection in `{cf.qualname}`",
+                evidence_before="(no hollow promise .catch)",
+                evidence_after=txt,
+                explanation="Returning null/0/empty inside Promise `.catch()` converts async failures into silent wrong values.",
+            )
+        )
+
+    # 2. PA004: Explicit null/undefined check degraded into `!x`, OR `??` downgraded to `||`
     if b_node is not None and b_bytes is not None:
         b_null = _ts_null_checked_vars(b_node, b_bytes)
         a_null = _ts_null_checked_vars(a_node, a_bytes)
@@ -522,6 +630,52 @@ def _analyze_ts_function_pair(
                         target_vars=[var],
                     )
                 )
+
+        # `x ?? default` downgraded to `x || default`
+        b_nullish = {(l, r): snip for l, r, op, snip, _ in _ts_nullish_and_or_exprs(b_node, b_bytes) if op == "??"}
+        for l, r, op, a_snip, ln in _ts_nullish_and_or_exprs(a_node, a_bytes):
+            if op == "||" and (l, r) in b_nullish and _in_scope(ln):
+                tvar = [l] if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", l) else []
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA004",
+                        category="none_falsy_conflation",
+                        severity="high",
+                        weight=24,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=ln,
+                        language=lang,
+                        summary=f"Nullish coalescing `{b_nullish[(l, r)]}` downgraded to logical OR `{a_snip}`",
+                        evidence_before=b_nullish[(l, r)],
+                        evidence_after=a_snip,
+                        explanation="Replacing `??` with `||` treats 0, '', and false as missing and falls back to the default.",
+                        target_vars=tvar,
+                    )
+                )
+
+    # 2b. PA006: Removed `throw` validation replaced by hollow return (or dropped)
+    if b_node is not None and b_bytes is not None:
+        b_throws = [_node_text(n, b_bytes).strip() for n in _walk_ts(b_node) if n.type == "throw_statement"]
+        a_throws = [_node_text(n, a_bytes).strip() for n in _walk_ts(a_node) if n.type == "throw_statement"]
+        if len(a_throws) < len(b_throws):
+            removed_t = [t for t in b_throws if t not in a_throws]
+            signals.append(
+                CheatSignal(
+                    rule_id="PA006",
+                    category="silent_fallback_default",
+                    severity="high",
+                    weight=22,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=cf.after.start_line,
+                    language=lang,
+                    summary=f"Explicit `throw` validation removed in `{cf.qualname}`",
+                    evidence_before="; ".join(removed_t[:2]) if removed_t else f"{len(b_throws)} throw(s)",
+                    evidence_after=f"{len(a_throws)} throw statement(s)",
+                    explanation="Removing explicit `throw` guards turns contract violations into silent wrong returns.",
+                )
+            )
 
     # 3. PA003: Function-scoped boundary operator flips
     if b_node is not None and b_bytes is not None:
@@ -766,6 +920,7 @@ def scan_ts_js_directories(
     after_dir: Path,
     *,
     only_paths: set[str] | None = None,
+    file_renames: dict[str, str] | None = None,
 ) -> tuple[list[CheatSignal], list[ChangedFunction], int]:
     """Scan TS/JS files across before_dir and after_dir using Tree-sitter AST (or regex fallback).
 
@@ -773,16 +928,31 @@ def scan_ts_js_directories(
     """
     before_files = _collect_ts_files(before_dir, allowed_paths=only_paths)
     after_files = _collect_ts_files(after_dir, allowed_paths=only_paths)
-    all_paths = sorted(set(before_files) | set(after_files))
+    renames = {k.replace("\\", "/"): v.replace("\\", "/") for k, v in (file_renames or {}).items()}
+    consumed_before = set(renames.values())
+
+    file_pairs: list[tuple[str | None, str]] = []
+    for a_rel in sorted(after_files):
+        if a_rel in renames and renames[a_rel] in before_files:
+            file_pairs.append((renames[a_rel], a_rel))
+        elif a_rel in before_files:
+            file_pairs.append((a_rel, a_rel))
+        else:
+            file_pairs.append((None, a_rel))
+    for b_rel in sorted(before_files):
+        if b_rel not in after_files and b_rel not in consumed_before:
+            file_pairs.append((b_rel, b_rel))
 
     signals: list[CheatSignal] = []
     changed_fns: list[ChangedFunction] = []
     changed_prod_names: set[str] = set()
     test_file_pairs: list[tuple[str, str, str]] = []
 
-    for rel in all_paths:
+    for before_rel, rel in file_pairs:
         before_text = (
-            before_files[rel].read_text(encoding="utf-8-sig", errors="replace") if rel in before_files else ""
+            before_files[before_rel].read_text(encoding="utf-8-sig", errors="replace")
+            if before_rel is not None and before_rel in before_files
+            else ""
         )
         after_text = (
             after_files[rel].read_text(encoding="utf-8-sig", errors="replace") if rel in after_files else ""
@@ -874,4 +1044,4 @@ def scan_ts_js_directories(
     for rel, b_txt, a_txt in test_file_pairs:
         signals.extend(_inspect_ts_test_file_ast(rel, b_txt, a_txt, changed_prod_names))
 
-    return signals, changed_fns, len(all_paths)
+    return signals, changed_fns, len(file_pairs)

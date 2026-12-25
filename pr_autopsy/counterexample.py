@@ -161,8 +161,8 @@ def _bind_seed_to_kwargs(
     pos_vals: list[Any],
     kw_vals: dict[str, Any],
 ) -> dict[str, Any] | None:
-    pos_params = [p for p in params if p.kind == "positional"]
-    all_names = {p.name for p in params if p.kind in {"positional", "kwonly"}}
+    pos_params = [p for p in params if p.kind in {"posonly", "positional"}]
+    all_names = {p.name for p in params if p.kind in {"posonly", "positional", "kwonly"}}
     if len(pos_vals) > len(pos_params):
         return None
     bound: dict[str, Any] = {}
@@ -175,7 +175,7 @@ def _bind_seed_to_kwargs(
     for p in params:
         if p.name not in bound and p.has_default and p.default_repr is not None:
             bound[p.name] = p.default_value
-    required = [p.name for p in params if p.kind in {"positional", "kwonly"} and not p.has_default]
+    required = [p.name for p in params if p.kind in {"posonly", "positional", "kwonly"} and not p.has_default]
     if any(r not in bound for r in required):
         return None
     return bound
@@ -426,12 +426,86 @@ def synthesize_counterexamples_split(
     params = [
         p
         for p in changed_fn.before.parameters
-        if p.kind in {"positional", "kwonly"}
+        if p.kind in {"posonly", "positional", "kwonly"}
     ]
+    posonly_order = [p.name for p in params if p.kind == "posonly"]
     is_ts = changed_fn.language in {"typescript", "javascript"}
     default_init = _default_init_kwargs(changed_fn) if not is_ts else {}
 
     if not params:
+        # For zero-arg methods or @property methods, probe constructor/self.<attr> boundaries!
+        init_specs = [
+            p
+            for p in changed_fn.before.class_init_params
+            if p.kind in {"posonly", "positional", "kwonly"}
+        ] if (not is_ts and changed_fn.before.is_method) else []
+        if init_specs:
+            base_init = {p.name: _default_baseline_value(p) for p in init_specs}
+            base_init.update(default_init)
+            init_names = {p.name for p in init_specs}
+            # Extract boundaries comparing `self.<attr>` against constants
+            attr_probes: dict[str, list[tuple[Any, str]]] = {}
+            for src in (changed_fn.before.source, changed_fn.after.source):
+                try:
+                    t = ast.parse(textwrap.dedent(src))
+                except SyntaxError:
+                    continue
+                for n in ast.walk(t):
+                    if isinstance(n, ast.Compare) and len(n.ops) == 1 and len(n.comparators) == 1:
+                        l, r = n.left, n.comparators[0]
+                        if (
+                            isinstance(l, ast.Attribute)
+                            and isinstance(l.value, ast.Name)
+                            and l.value.id == "self"
+                            and l.attr in init_names
+                            and isinstance(r, ast.Constant)
+                            and isinstance(r.value, (int, float))
+                            and not isinstance(r.value, bool)
+                        ):
+                            v = r.value
+                            attr_probes.setdefault(l.attr, []).extend(
+                                [
+                                    (v, f"Exact AST boundary `self.{l.attr}={v}`"),
+                                    (v - 1, f"AST boundary-1 `self.{l.attr}={v - 1}`"),
+                                    (v + 1, f"AST boundary+1 `self.{l.attr}={v + 1}`"),
+                                ]
+                            )
+            zero_cases: list[CounterExample] = []
+            seen_init: set[str] = set()
+            candidates_init: list[tuple[dict[str, Any], str, str]] = []
+            for aname, plist in attr_probes.items():
+                for val, rat in plist:
+                    ik = dict(base_init)
+                    ik[aname] = val
+                    candidates_init.append((ik, rat, "ast_boundary"))
+            candidates_init.append((base_init, "Default instance baseline call", "type_edge"))
+            for p in init_specs:
+                for val, rat in _edge_values_for_param(p):
+                    ik = dict(base_init)
+                    ik[p.name] = val
+                    candidates_init.append((ik, rat, "type_edge"))
+            for ik, rat, gen in candidates_init:
+                key = _canonical_key({}, ik)
+                if key in seen_init:
+                    continue
+                seen_init.add(key)
+                zero_cases.append(
+                    CounterExample(
+                        case_id=f"{changed_fn.qualname}:{len(zero_cases) + 1}",
+                        target_symbol=changed_fn.qualname,
+                        module_path=changed_fn.module_path,
+                        language=changed_fn.language,
+                        args=[],
+                        kwargs={},
+                        init_kwargs=ik,
+                        rationale=rat,
+                        generator=gen,  # type: ignore[arg-type]
+                    )
+                )
+                if len(zero_cases) >= max_cases:
+                    break
+            return zero_cases, []
+
         return [
             CounterExample(
                 case_id=f"{changed_fn.qualname}:0",
@@ -546,6 +620,28 @@ def synthesize_counterexamples_split(
                 combo[pname] = value_list[0][0]
         _add(2, combo, "Simultaneous exact AST boundaries across parameters", "ast_boundary")
 
+    # 4b. Always include baseline call itself + equal-operand probe for var1 op var2 comparisons
+    _add(3, baseline, "Baseline call across default/seed inputs", "type_edge")
+    if not is_ts:
+        for src in sources:
+            try:
+                t = ast.parse(textwrap.dedent(src))
+            except SyntaxError:
+                continue
+            for n in ast.walk(t):
+                if isinstance(n, ast.Compare) and len(n.ops) == 1 and len(n.comparators) == 1:
+                    l, r = n.left, n.comparators[0]
+                    if (
+                        isinstance(l, ast.Name)
+                        and isinstance(r, ast.Name)
+                        and l.id in param_names
+                        and r.id in param_names
+                        and l.id != r.id
+                    ):
+                        eq_case = dict(baseline)
+                        eq_case[l.id] = baseline[r.id]
+                        _add(2, eq_case, f"Equal-operand boundary `{l.id} == {r.id}`", "ast_boundary")
+
     # 5. Recorded runtime seeds (priority = 2) & static test seeds (priority = 3)
     for idx, (rkw, rikw) in enumerate(runtime_seed_pairs[:4], start=1):
         _add(2, rkw, f"Runtime seed #{idx} recorded from test execution", "runtime_seed", ikw=rikw or baseline_init)
@@ -555,6 +651,10 @@ def synthesize_counterexamples_split(
     # 6. Type-annotation edge probes (priority = 4)
     for p in params:
         for val, rationale in _edge_values_for_param(p):
+            if is_ts and val is None and (p.has_default or _is_optional(p.annotation)):
+                case_undef = dict(baseline)
+                case_undef[p.name] = {"__js__": "undefined"}
+                _add(3, case_undef, f"Optional TS param `{p.name}` set to undefined", "type_edge")
             case = dict(baseline)
             case[p.name] = val
             _add(4, case, rationale, "type_edge")
@@ -568,7 +668,15 @@ def synthesize_counterexamples_split(
         if key in seen:
             continue
         seen.add(key)
-        args_list = [kwargs[name] for name in param_order] if is_ts else []
+        if is_ts:
+            args_list = [kwargs[name] for name in param_order]
+            call_kw: dict[str, Any] = {}
+        elif posonly_order:
+            args_list = [kwargs[name] for name in posonly_order]
+            call_kw = {k: v for k, v in kwargs.items() if k not in posonly_order}
+        else:
+            args_list = []
+            call_kw = kwargs
         unique_cases.append(
             CounterExample(
                 case_id=f"{changed_fn.qualname}:{len(unique_cases) + 1}",
@@ -576,7 +684,7 @@ def synthesize_counterexamples_split(
                 module_path=changed_fn.module_path,
                 language=changed_fn.language,
                 args=args_list,
-                kwargs={} if is_ts else kwargs,
+                kwargs=call_kw,
                 init_kwargs={} if is_ts else ikw,
                 rationale=rationale,
                 generator=gen,  # type: ignore[arg-type]

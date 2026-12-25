@@ -20,12 +20,16 @@ All notable changes to **PR-Autopsy** are documented in this file.
 - **Runtime Test Seed Recorder (`--harvest-tests auto|unittest|pytest`)**:
   - Captures real runtime call arguments and instance state from baseline unit tests using an isolated `sys.setprofile` subprocess hook to seed complex non-scalar function signatures.
 - **Sandbox & Diff Engine Production Upgrades**:
-  - Fast single-call `git archive` + `git diff --name-status -M` incremental snapshots covering Python, TypeScript/JavaScript, and supporting data/config assets.
-  - Import-time PEP 578 `sys.addaudithook` Audit Wall (blocks top-level module file writes, network calls, and subprocess launches during import).
-  - Native `async def` execution (`asyncio.run`), parameterized class & `@dataclass`/`BaseModel` instantiation (`init_kwargs`), and automatic target `.venv` interpreter detection (`--python`).
+  - Fast scoped `git ls-tree -r -l -z` + `git cat-file --batch` + `git diff --name-status -M` (`core.quotepath=false`) covering Python, TypeScript/JavaScript, cross-file `git mv` renames, and uncommitted local edits (`--working-tree` / `--head WORKTREE`).
+  - Native `src/` package layout support across Python sandbox, runtime seed harvester, and generated `pytest` regression snippets.
+  - Import-time PEP 578 `sys.addaudithook` Audit Wall (blocks top-level module file writes, network calls, and subprocess launches during import) paired with pre-allocated `asyncio` loop, positional-only parameters (`/`), `@property`, parameterized class/`@dataclass`/`BaseModel` instantiation (`init_kwargs`), and automatic target `.venv` detection (`--python`).
   - Zero-hallucination LLM verification filter (`--use-llm`): LLM-proposed counterexamples are admitted only when confirmed divergent in the isolated sandbox.
-- **CI/CD Turnkey Integrations & Benchmarks**:
-  - Added composite GitHub Action (`action.yml`), `.pre-commit-hooks.yaml`, copy-pasteable `pytest` / `expect` regression test snippets in PR comments and HTML cards, and reproducible `pr-autopsy benchmark` (TPR + clean-refactor FPR + real-world Git commit audit).
+  - Minified JS bundle auto-skip (`_is_minified_source`) and TS `undefined` sentinel support in the Node.js differential sandbox.
+- **Red-Team Detector Hardening**:
+  - Multi-statement hollow `except`/`catch` tracking, TS Promise `.catch(() => null/0/{})`, chained comparisons (`0 <= x <= 10`), boolean `and` ↔ `or` flips, `self.<attr>`/`cfg["k"]` None-to-falsy conflation, TS nullish coalescing `??` → `||`, `in (...)` tuple shortcuts, deleted `raise`/`throw` guards without hollow returns, `@pytest.mark.parametrize` case pruning, external clock/I/O pinning allowlist for `PA008`.
+- **CI/CD Turnkey Integrations & Wheel Packaging**:
+  - Bundled demo fixture inside `pr_autopsy/_demo_fixture/` so `pip install pr-autopsy && pr-autopsy demo` works from any working directory without writing into `site-packages`.
+  - GitHub Code Scanning compliant SARIF 2.1.0 (`fullDescription`, `helpUri`, deterministic `partialFingerprints`), composite GitHub Action (`action.yml`) exposing `verdict` and `silent-lie-score` outputs, dual-stage `.pre-commit-hooks.yaml`, and cross-OS GitHub Actions CI (`.github/workflows/ci.yml`).
 
 ### Fixed
 - Diff-scoped static checks using `changed_lines` to prevent noise from untouched legacy code inside modified functions.

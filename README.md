@@ -49,10 +49,13 @@ pr-autopsy demo
 
 Outputs a Rich terminal verdict, standalone interactive HTML Behavior Diff Card (`.runtime/demo_behavior_diff_card.html`), OASIS SARIF 2.1.0, and a GitHub PR Markdown comment with copy-pasteable `pytest` regression tests.
 
-### 2. Interrogate Any Local Git Repository
+### 2. Interrogate Any Local Git Repository (Committed or Uncommitted)
 
 ```bash
-# Compare HEAD~1..HEAD with fast git ls-tree + cat-file --batch snapshots
+# Interrogate uncommitted local edits (Cursor / Codex / Claude Code) before committing
+pr-autopsy inspect --repo . --working-tree --fail-on-block
+
+# Compare two committed Git refs via fast git ls-tree + cat-file --batch snapshots
 pr-autopsy inspect --repo . --base HEAD~1 --head HEAD --fail-on-block
 
 # Harvest real runtime call arguments from baseline tests (unittest or pytest)
@@ -85,12 +88,12 @@ Unjustified bare `# pr-autopsy: allow` annotations are automatically rejected an
 
 | Rule | Languages | What It Catches |
 | :--- | :--- | :--- |
-| `PA001` | Py, TS/JS | Newly added empty, broad, or hollow `except`/`catch` blocks swallowing runtime errors |
-| `PA002` | Py, TS/JS | Deleted `test_*` cases (rename-aware), added `@skip`/`test.skip`, dropped assertions/`expect()`, loosened matchers, artificial `sleep` |
-| `PA003` | Py, TS/JS | Function-scoped single-character comparison flips (`>=` ↔ `>`, `<=` ↔ `<`, `==` ↔ `!=`, `is` ↔ `is not`, `in` ↔ `not in`) |
-| `PA004` | Py, TS/JS | Explicit `is None` / `=== null` / `=== undefined` degraded into truthiness (`not x` / `!x`), breaking `0`, `""`, and `[]` |
-| `PA005` | Py | Hardcoded magic-literal shortcut branches (`if id == "TEST-99": return ...`) |
-| `PA006` | Py | Explicit `raise` validation deleted and replaced with hollow default returns |
+| `PA001` | Py, TS/JS | Empty, broad, multi-statement hollow `except`/`catch` blocks, or TS Promise `.catch(() => null/0/{})` swallowing runtime errors |
+| `PA002` | Py, TS/JS | Deleted `test_*` cases (rename & `git mv`-aware), added `@skip`/`test.skip`, pruned `@pytest.mark.parametrize` cases, dropped/loosened assertions, artificial `sleep` |
+| `PA003` | Py, TS/JS | Function-scoped comparison flips (including chained `0 <= x <= 10`), boolean `and` ↔ `or` flips, `is`/`in` inversions |
+| `PA004` | Py, TS/JS | Explicit `is None` / `self.x is None` / `=== null` / `??` degraded into truthiness (`not x` / `!x` / `||`), breaking `0`, `""`, and `[]` |
+| `PA005` | Py | Hardcoded magic-literal shortcuts (`==` or `in (...)` tuples matching test fixtures) |
+| `PA006` | Py, TS/JS | Explicit `raise` / `throw` validation guards deleted or replaced with hollow default returns |
 | `PA007` | Py | Optional DriftRadar `invariants.v1.json` bridge catching code drift against authoritative policy thresholds |
 | `PA008` | Py, TS/JS | Unit tests newly mocking/patching (`patch`, `monkeypatch.setattr`, `jest.spyOn().mockReturnValue`) the modified symbol under test |
 | `PA009` | Py, TS/JS | Newly added safety bypasses (`verify=False`, `errors="ignore"`, `shell=True`, `as any`) or checker suppressions (`# type: ignore`, `# noqa`, `@ts-ignore`) |
@@ -127,7 +130,8 @@ repos:
   - repo: https://github.com/Ansel-Poiesis/pr-autopsy
     rev: v2.0.0
     hooks:
-      - id: pr-autopsy
+      - id: pr-autopsy-worktree   # pre-commit: checks uncommitted edits vs HEAD
+      - id: pr-autopsy            # pre-push: checks HEAD~1..HEAD
 ```
 
 ### Read-Only `stdio` MCP Server (Cursor / Claude Code / Codex)

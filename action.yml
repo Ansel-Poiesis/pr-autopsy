@@ -11,7 +11,7 @@ inputs:
     required: false
     default: ""
   head-ref:
-    description: "Head Git ref to inspect."
+    description: "Head Git ref to inspect (or WORKTREE)."
     required: false
     default: "HEAD"
   python-version:
@@ -46,8 +46,18 @@ inputs:
     description: "Path to write standalone HTML Behavior Diff Card."
     required: false
     default: "pr-autopsy-card.html"
+  json-file:
+    description: "Path to write structured JSON report."
+    required: false
+    default: "pr-autopsy-report.json"
 
 outputs:
+  verdict:
+    description: "Overall PR-Autopsy verdict: PASS, WARN, or BLOCK."
+    value: ${{ steps.run-autopsy.outputs.verdict }}
+  silent-lie-score:
+    description: "Bounded 0-100 Silent-Lie Score."
+    value: ${{ steps.run-autopsy.outputs.silent_lie_score }}
   sarif-file:
     description: "Path to generated SARIF 2.1.0 report."
     value: ${{ inputs.sarif-file }}
@@ -69,6 +79,7 @@ runs:
     - name: Install PR-Autopsy
       shell: bash
       run: |
+        python -m pip install --upgrade pip setuptools wheel
         if [ "${{ inputs.install-tree-sitter }}" = "true" ]; then
           python -m pip install --upgrade "${{ github.action_path }}[ts]"
         else
@@ -76,6 +87,7 @@ runs:
         fi
 
     - name: Run PR-Autopsy Interrogation
+      id: run-autopsy
       shell: bash
       run: |
         BASE_REF="${{ inputs.base-ref }}"
@@ -95,11 +107,30 @@ runs:
           --sarif "${{ inputs.sarif-file }}"
           --pr-comment "${{ inputs.comment-file }}"
           --html "${{ inputs.html-file }}"
+          --json "${{ inputs.json-file }}"
         )
         if [ -n "${{ inputs.invariants-path }}" ]; then
           ARGS+=(--invariants "${{ inputs.invariants-path }}")
         fi
-        if [ "${{ inputs.fail-on-block }}" = "true" ]; then
-          ARGS+=(--fail-on-block)
-        fi
+        set +e
         pr-autopsy "${ARGS[@]}"
+        RC=$?
+        set -e
+
+        if [ -f "${{ inputs.json-file }}" ]; then
+          VERDICT=$(python -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); print(d.get('verdict','UNKNOWN'))" "${{ inputs.json-file }}")
+          SCORE=$(python -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); print(d.get('silent_lie_score',0))" "${{ inputs.json-file }}")
+          echo "verdict=${VERDICT}" >> "$GITHUB_OUTPUT"
+          echo "silent_lie_score=${SCORE}" >> "$GITHUB_OUTPUT"
+        else
+          echo "verdict=ERROR" >> "$GITHUB_OUTPUT"
+          echo "silent_lie_score=0" >> "$GITHUB_OUTPUT"
+          exit "$RC"
+        fi
+
+        if [ "$RC" -ne 0 ]; then
+          exit "$RC"
+        fi
+        if [ "${{ inputs.fail-on-block }}" = "true" ] && [ "$VERDICT" = "BLOCK" ]; then
+          exit 2
+        fi

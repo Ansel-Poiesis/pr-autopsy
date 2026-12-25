@@ -1,6 +1,14 @@
+- id: pr-autopsy-worktree
+  name: PR-Autopsy (Pre-Commit Working Tree Gate)
+  description: Interrogate uncommitted local edits against HEAD before committing.
+  entry: pr-autopsy inspect --repo . --working-tree --fail-on-block
+  language: python
+  pass_filenames: false
+  stages: [pre-commit]
+
 - id: pr-autopsy
-  name: PR-Autopsy Counterfactual Gate
-  description: Catch AI-introduced silent regressions, swallowed exceptions, boundary flips, and weakened tests before merge.
+  name: PR-Autopsy (Pre-Push Commit Gate)
+  description: Catch AI-introduced silent regressions, swallowed exceptions, boundary flips, and weakened tests before push.
   entry: pr-autopsy inspect --repo . --base HEAD~1 --head HEAD --fail-on-block
   language: python
   pass_filenames: false

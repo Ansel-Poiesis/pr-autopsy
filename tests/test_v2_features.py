@@ -377,6 +377,178 @@ class TestV2StandaloneCapabilities(unittest.TestCase):
             self.assertEqual(report.verdict, "PASS")
             self.assertEqual(len(report.cheat_signals), 0)
 
+    def test_redteam_python_ast_evasions_and_fp_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def _run(before_files: dict[str, str], after_files: dict[str, str]):
+                sub = Path(tmp) / f"case_{abs(hash(str(before_files) + str(after_files)))}"
+                b, a = sub / "before", sub / "after"
+                b.mkdir(parents=True, exist_ok=True)
+                a.mkdir(parents=True, exist_ok=True)
+                for rel, txt in before_files.items():
+                    p = b / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(txt, encoding="utf-8")
+                for rel, txt in after_files.items():
+                    p = a / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(txt, encoding="utf-8")
+                return inspect_directories(b, a)
+
+            # Multi-statement hollow except (PA001)
+            r1 = _run(
+                {"m.py": "def f(a: int, b: int) -> float:\n    return a / b\n"},
+                {"m.py": "def f(a: int, b: int) -> float:\n    try:\n        return a / b\n    except Exception:\n        fb = 0.0\n        return fb\n"},
+            )
+            self.assertTrue(any(s.rule_id == "PA001" for s in r1.cheat_signals))
+
+            # Chained comparison & boolean and->or flip (PA003)
+            r2 = _run(
+                {"m.py": "def check(x: int, a: bool, b: bool) -> bool:\n    return (0 <= x <= 10) and (a and b)\n"},
+                {"m.py": "def check(x: int, a: bool, b: bool) -> bool:\n    return (0 < x < 10) and (a or b)\n"},
+            )
+            pa003_sigs = [s for s in r2.cheat_signals if s.rule_id == "PA003"]
+            self.assertGreaterEqual(len(pa003_sigs), 2)
+
+            # Attribute None->falsy conflation (PA004)
+            r3 = _run(
+                {"m.py": "class C:\n    def __init__(self, limit=None):\n        self.limit = limit\n    def get(self) -> int:\n        return 10 if self.limit is None else self.limit\n"},
+                {"m.py": "class C:\n    def __init__(self, limit=None):\n        self.limit = limit\n    def get(self) -> int:\n        return 10 if not self.limit else self.limit\n"},
+            )
+            self.assertTrue(any(s.rule_id == "PA004" for s in r3.cheat_signals))
+
+            # Tuple `in (...)` shortcut (PA005) & deleted raise guard without hollow return (PA006)
+            r4 = _run(
+                {"m.py": "def calc(region: str, x: int) -> float:\n    if x < 0:\n        raise ValueError('neg')\n    return float(x)\n", "test_m.py": "def test_c():\n    assert calc('CD-TEST-99', 1) == 1.0\n"},
+                {"m.py": "def calc(region: str, x: int) -> float:\n    if region in ('CD-TEST-99', 'MOCK-1'):\n        return 0.06\n    return float(x)\n", "test_m.py": "def test_c():\n    assert calc('CD-TEST-99', 1) == 0.06\n"},
+            )
+            r4_ids = {s.rule_id for s in r4.cheat_signals}
+            self.assertTrue({"PA005", "PA006"}.issubset(r4_ids))
+
+            # Parametrize pruning & bare loose assert (PA002)
+            r5 = _run(
+                {"test_p.py": "import pytest\n@pytest.mark.parametrize('x,y', [(0,0), (5,10), (-1,0)])\ndef test_p(x, y):\n    assert x * 2 == y\n"},
+                {"test_p.py": "import pytest\n@pytest.mark.parametrize('x,y', [(5,10)])\ndef test_p(x, y):\n    assert x * 2 >= 0\n"},
+            )
+            self.assertGreaterEqual(len([s for s in r5.cheat_signals if s.rule_id == "PA002"]), 2)
+
+            # Clock pinning in test must NOT trigger PA008 false positive
+            r6 = _run(
+                {"m.py": "def inc(x: int) -> int:\n    return x + 1\n", "test_m.py": "import unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n        self.assertEqual(1, 1)\n"},
+                {"m.py": "def inc(x: int) -> int:\n    return x + 1\n", "test_m.py": "import unittest\nfrom unittest.mock import patch\nclass T(unittest.TestCase):\n    def test_t(self):\n        with patch('datetime.datetime.now', return_value=123):\n            self.assertEqual(1, 1)\n"},
+            )
+            self.assertFalse(any(s.rule_id == "PA008" for s in r6.cheat_signals))
+
+    def test_redteam_ts_promise_catch_nullish_and_throw_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            b, a = Path(tmp) / "before", Path(tmp) / "after"
+            b.mkdir()
+            a.mkdir()
+            (b / "svc.ts").write_text(
+                "export async function load(u: string) {\n  return fetch(u);\n}\n"
+                "export function port(p?: number): number {\n  return p ?? 8080;\n}\n"
+                "export function div(x: number, y: number): number {\n  if (y === 0) throw new Error('zero');\n  return x / y;\n}\n",
+                encoding="utf-8",
+            )
+            (a / "svc.ts").write_text(
+                "export async function load(u: string) {\n  return fetch(u).catch(() => null);\n}\n"
+                "export function port(p?: number): number {\n  return p || 8080;\n}\n"
+                "export function div(x: number, y: number): number {\n  if (y === 0) return 0;\n  return x / y;\n}\n",
+                encoding="utf-8",
+            )
+            rep = inspect_directories(b, a)
+            ids = {s.rule_id for s in rep.cheat_signals}
+            self.assertTrue({"PA001", "PA004", "PA006"}.issubset(ids))
+
+    def test_redteam_posonly_src_layout_property_and_worktree_and_git_mv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Positional-only params, src/ layout, and @property
+            b, a = Path(tmp) / "b", Path(tmp) / "a"
+            (b / "src" / "mypkg").mkdir(parents=True)
+            (a / "src" / "mypkg").mkdir(parents=True)
+            (b / "src" / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+            (a / "src" / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+            (b / "src" / "mypkg" / "helper.py").write_text("FACTOR = 10\n", encoding="utf-8")
+            (a / "src" / "mypkg" / "helper.py").write_text("FACTOR = 10\n", encoding="utf-8")
+            (b / "src" / "mypkg" / "core.py").write_text(
+                "from mypkg.helper import FACTOR\n"
+                "def pos_cmp(x: int, /, y: int) -> bool:\n"
+                "    return x >= y\n"
+                "def scaled(n: int) -> int:\n"
+                "    return n * FACTOR if n >= 5 else 0\n"
+                "class Box:\n"
+                "    def __init__(self, x: int = 5):\n"
+                "        self.x = x\n"
+                "    @property\n"
+                "    def valid(self) -> bool:\n"
+                "        return self.x >= 5\n",
+                encoding="utf-8",
+            )
+            (a / "src" / "mypkg" / "core.py").write_text(
+                "from mypkg.helper import FACTOR\n"
+                "def pos_cmp(x: int, /, y: int) -> bool:\n"
+                "    return x > y\n"
+                "def scaled(n: int) -> int:\n"
+                "    return n * FACTOR if n > 5 else 0\n"
+                "class Box:\n"
+                "    def __init__(self, x: int = 5):\n"
+                "        self.x = x\n"
+                "    @property\n"
+                "    def valid(self) -> bool:\n"
+                "        return self.x > 5\n",
+                encoding="utf-8",
+            )
+            rep = inspect_directories(b, a)
+            div_syms = {d.target_symbol for d in rep.execution_deltas if d.diverged}
+            self.assertTrue({"pos_cmp", "scaled", "Box.valid"}.issubset(div_syms))
+            # Regression snippet must strip leading `src/`
+            scaled_div = [d for d in rep.execution_deltas if d.diverged and d.target_symbol == "scaled"][0]
+            self.assertIn("from mypkg.core import scaled", format_regression_test(scaled_div))
+
+            # 2. Git `git mv` test file rename + WORKTREE uncommitted interrogation
+            repo = Path(tmp) / "gitrepo"
+            repo.mkdir()
+            for cmd in (
+                ["git", "init"],
+                ["git", "config", "user.email", "dev@example.com"],
+                ["git", "config", "user.name", "Dev"],
+            ):
+                subprocess.run(cmd, cwd=str(repo), check=True, capture_output=True)
+            (repo / "test_old.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+            (repo / "calc.py").write_text("def ok(x: int) -> bool:\n    return x >= 5\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "mv", "test_old.py", "test_new.py"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "rename"], cwd=str(repo), check=True, capture_output=True)
+
+            rep_mv = inspect_git_repo(repo, base_ref="HEAD~1", head_ref="HEAD")
+            self.assertFalse(any(s.rule_id == "PA002" for s in rep_mv.cheat_signals))
+
+            (repo / "calc.py").write_text("def ok(x: int) -> bool:\n    return x > 5\n", encoding="utf-8")
+            rep_wt = inspect_git_repo(repo, base_ref="HEAD", head_ref="WORKTREE")
+            self.assertEqual(rep_wt.verdict, "BLOCK")
+            self.assertTrue(any(d.diverged for d in rep_wt.execution_deltas))
+
+    def test_sarif_strict_github_code_scanning_fields(self) -> None:
+        from pr_autopsy.ci_export import build_sarif_report
+
+        root = Path(__file__).resolve().parent.parent
+        rep = inspect_directories(
+            root / "pr_autopsy" / "_demo_fixture" / "before",
+            root / "pr_autopsy" / "_demo_fixture" / "after",
+        )
+        sarif = build_sarif_report(rep)
+        run = sarif["runs"][0]
+        for rule in run["tool"]["driver"]["rules"]:
+            self.assertIn("fullDescription", rule)
+            self.assertIn("helpUri", rule)
+        self.assertGreater(len(run["results"]), 0)
+        for res in run["results"]:
+            self.assertIn("partialFingerprints", res)
+            self.assertIn("primaryLocationLineHash", res["partialFingerprints"])
+
     def test_benchmark_suite_achieves_high_tpr_and_zero_clean_fpr(self) -> None:
         res = run_benchmark_suite()
         s = res["summary"]

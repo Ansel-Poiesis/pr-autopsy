@@ -140,6 +140,9 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
 
 def _load_target_module(root_dir: str, module_relpath: str) -> Any:
     root = Path(root_dir).resolve()
+    src_dir = root / "src"
+    if src_dir.is_dir() and str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
@@ -149,9 +152,16 @@ def _load_target_module(root_dir: str, module_relpath: str) -> Any:
         raise FileNotFoundError(f"Target module not found: {full_path}")
 
     parts = list(rel.with_suffix("").parts)
-    is_pkg = all((root / Path(*parts[:i]) / "__init__.py").exists() for i in range(1, len(parts)))
-    if is_pkg and parts:
-        module_name = ".".join(parts)
+    # Support standard `src/<pkg>/...` layout cleanly
+    pkg_base = root
+    pkg_parts = list(parts)
+    if len(pkg_parts) >= 2 and pkg_parts[0] == "src" and src_dir.is_dir():
+        pkg_base = src_dir
+        pkg_parts = pkg_parts[1:]
+
+    is_pkg = all((pkg_base / Path(*pkg_parts[:i]) / "__init__.py").exists() for i in range(1, len(pkg_parts)))
+    if is_pkg and pkg_parts:
+        module_name = ".".join(pkg_parts)
         return importlib.import_module(module_name)
 
     safe_name = f"_pr_autopsy_target_{abs(hash(str(full_path)))}"
@@ -180,7 +190,6 @@ def _resolve_callable(module: Any, qualname: str, init_kwargs: dict[str, Any] | 
 
     kw = dict(init_kwargs or {})
     if kw:
-        # Filter init_kwargs to accepted constructor parameters if inspectable
         try:
             sig = inspect.signature(obj)
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -191,6 +200,11 @@ def _resolve_callable(module: Any, qualname: str, init_kwargs: dict[str, Any] | 
         instance = obj(**kw)
     else:
         instance = obj()
+
+    # Support @property / cached_property cleanly as a zero-arg callable
+    if isinstance(raw_attr, property) or type(raw_attr).__name__ == "cached_property":
+        return lambda: getattr(instance, method_name)
+
     return getattr(instance, method_name)
 
 

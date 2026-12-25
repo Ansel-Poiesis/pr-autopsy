@@ -39,8 +39,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "pr_autopsy_inspect_git",
         "description": (
-            "Interrogate two Git refs (default HEAD~1..HEAD) in a local repository and return a "
-            "compact verdict, Silent-Lie Score, static signals, and sandbox counterexample divergences."
+            "Interrogate two Git refs (default HEAD~1..HEAD, or pass head_ref='WORKTREE' with base_ref='HEAD' "
+            "to inspect uncommitted local edits before committing) and return a compact verdict, Silent-Lie Score, "
+            "static signals, and sandbox counterexample divergences."
         ),
         "inputSchema": {
             "type": "object",
@@ -193,7 +194,8 @@ class PRAutopsyMCPServer:
             return _compact_report(report, max_signals=max_signals)
 
         if name == "pr_autopsy_interrogate_snippet":
-            filename = Path(str(args.get("filename", "snippet.py"))).name
+            raw_name = Path(str(args.get("filename", "snippet.py"))).name
+            filename = raw_name if raw_name and raw_name not in {".", ".."} else "snippet.py"
             with tempfile.TemporaryDirectory(prefix="pr_autopsy_snip_") as tmp:
                 b_dir = Path(tmp) / "before"
                 a_dir = Path(tmp) / "after"

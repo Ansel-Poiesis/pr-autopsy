@@ -130,11 +130,16 @@ def _extract_parameters(
     is_classmethod: bool,
 ) -> list[ParameterSpec]:
     args = node.args
-    pos_args = list(args.posonlyargs) + list(args.args)
+    posonly = list(args.posonlyargs)
+    regular = list(args.args)
+    num_posonly = len(posonly)
+    pos_args = posonly + regular
     if is_method and not is_staticmethod and pos_args:
         first_name = pos_args[0].arg
         if (is_classmethod and first_name == "cls") or (not is_classmethod and first_name == "self"):
             pos_args = pos_args[1:]
+            if num_posonly > 0:
+                num_posonly -= 1
 
     num_pos = len(pos_args)
     num_defaults = len(args.defaults)
@@ -152,7 +157,7 @@ def _extract_parameters(
                 has_default=has_default,
                 default_value=lit_val if ok_lit else None,
                 default_repr=ast.unparse(default_node) if default_node is not None else None,
-                kind="positional",
+                kind="posonly" if idx < num_posonly else "positional",
             )
         )
 
@@ -297,6 +302,7 @@ def extract_functions_from_source(source: str, file_path: str) -> dict[str, Func
                 decorators = _decorator_names(node)
                 is_static = any(d.split("(")[0].endswith("staticmethod") for d in decorators)
                 is_cls = any(d.split("(")[0].endswith("classmethod") for d in decorators)
+                is_prop = any(d.split("(")[0] == "property" or d.split("(")[0].endswith(".cached_property") for d in decorators)
                 is_method = class_prefix is not None and not is_nested
 
                 dec_lines = [getattr(d, "lineno", node.lineno) for d in node.decorator_list]
@@ -322,6 +328,7 @@ def extract_functions_from_source(source: str, file_path: str) -> dict[str, Func
                     is_method=is_method,
                     is_staticmethod=is_static,
                     is_classmethod=is_cls,
+                    is_property=is_prop,
                     is_nested=is_nested,
                     is_dataclass_method=is_dc_class and is_method,
                     decorators=decorators,
@@ -414,21 +421,37 @@ def parse_directory_pair(
     after_dir: Path,
     *,
     only_paths: set[str] | None = None,
+    file_renames: dict[str, str] | None = None,
 ) -> tuple[list[ChangedFunction], int]:
     """Compare two directories of Python files and map every changed function/test.
 
-    Detects intra-file renames so renamed tests are paired as `modified` rather than
-    triggering false-positive PA002 deleted-test alerts.
+    Supports both cross-file renames (`git mv` via `file_renames`: new_path -> old_path)
+    and intra-file function/test renames so refactoring never triggers false PA002 deletions.
     """
     before_files = _collect_py_files(before_dir, allowed_paths=only_paths)
     after_files = _collect_py_files(after_dir, allowed_paths=only_paths)
-    all_rel_paths = sorted(set(before_files) | set(after_files))
+    renames = {k.replace("\\", "/"): v.replace("\\", "/") for k, v in (file_renames or {}).items()}
+    consumed_before_paths = set(renames.values())
+
+    # Build (before_rel_or_none, after_rel) pairs
+    file_pairs: list[tuple[str | None, str]] = []
+    for after_rel in sorted(after_files):
+        if after_rel in renames and renames[after_rel] in before_files:
+            file_pairs.append((renames[after_rel], after_rel))
+        elif after_rel in before_files:
+            file_pairs.append((after_rel, after_rel))
+        else:
+            file_pairs.append((None, after_rel))
+    for before_rel in sorted(before_files):
+        if before_rel not in after_files and before_rel not in consumed_before_paths:
+            file_pairs.append((before_rel, before_rel))
+
     changed_functions: list[ChangedFunction] = []
 
-    for rel_path in all_rel_paths:
+    for before_rel, rel_path in file_pairs:
         before_text = (
-            before_files[rel_path].read_text(encoding="utf-8-sig", errors="replace")
-            if rel_path in before_files
+            before_files[before_rel].read_text(encoding="utf-8-sig", errors="replace")
+            if before_rel is not None and before_rel in before_files
             else ""
         )
         after_text = (
@@ -570,12 +593,12 @@ def parse_directory_pair(
                 )
             )
 
-    return changed_functions, len(all_rel_paths)
+    return changed_functions, len(file_pairs)
 
 
 def _git_output(repo_dir: Path, args: list[str]) -> str:
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=str(repo_dir),
         capture_output=True,
         text=True,
@@ -599,7 +622,7 @@ def _materialize_git_ref_batch(
     Scopes extraction around `changed_paths` and their package roots so large monorepos stay fast.
     """
     ls_proc = subprocess.run(
-        ["git", "ls-tree", "-r", "-l", "-z", ref],
+        ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", ref],
         cwd=str(repo_dir),
         capture_output=True,
         check=False,
@@ -687,19 +710,110 @@ def _materialize_git_ref_batch(
             out_path.write_bytes(data)
 
 
-def get_git_changed_paths(repo_dir: Path, base_ref: str, head_ref: str) -> set[str]:
-    """Return all changed/added/deleted/renamed relative POSIX paths between base_ref and head_ref."""
-    out = _git_output(repo_dir, ["diff", "--name-status", "-M", base_ref, head_ref])
+def _materialize_worktree_snapshot(
+    repo_dir: Path,
+    dest_dir: Path,
+    changed_paths: set[str],
+) -> None:
+    """Copy scoped live working-tree files (tracked + untracked changed files) into dest_dir."""
+    import shutil
+
+    changed_norm = {p.replace("\\", "/") for p in changed_paths}
+    changed_py_roots = {Path(p).parts[0] for p in changed_norm if p.endswith(".py") and Path(p).parts}
+    changed_ts_dirs = {
+        Path(p).parent.as_posix()
+        for p in changed_norm
+        if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+    }
+    has_py_changes = any(p.endswith(".py") for p in changed_norm)
+    dest_resolved = dest_dir.resolve()
+    repo_resolved = repo_dir.resolve()
+
+    # Collect tracked + untracked-non-ignored paths via `git ls-files`
+    ls_out = _git_output(repo_resolved, ["ls-files", "-co", "--exclude-standard"])
+    candidates = {ln.strip().replace("\\", "/") for ln in ls_out.splitlines() if ln.strip()} | changed_norm
+
+    for rel_str in sorted(candidates):
+        rel = Path(rel_str)
+        if rel.is_absolute() or ".." in rel.parts:
+            continue
+        if any(part in IGNORED_DIRS for part in rel.parts) or rel.name.lower() in _SKIP_FILENAMES:
+            continue
+        src = (repo_resolved / rel).resolve()
+        if not src.is_file():
+            continue
+        try:
+            if src.stat().st_size > _MAX_ASSET_BYTES:
+                continue
+        except OSError:
+            continue
+
+        is_root_cfg = len(rel.parts) == 1 and rel.name in {".pr-autopsy.toml", "package.json", "tsconfig.json"}
+        is_changed = rel_str in changed_norm
+        is_needed_py = has_py_changes and rel.suffix.lower() == ".py" and (
+            not changed_py_roots or len(rel.parts) == 1 or rel.parts[0] in changed_py_roots
+        )
+        is_sibling_ts = (
+            rel.suffix.lower() in {".ts", ".js", ".mjs", ".cjs"}
+            and rel.parent.as_posix() in changed_ts_dirs
+        )
+        if not (is_changed or is_root_cfg or is_needed_py or is_sibling_ts):
+            continue
+
+        out_path = (dest_resolved / rel).resolve()
+        try:
+            out_path.relative_to(dest_resolved)
+        except ValueError:
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, out_path)
+
+
+def get_git_changed_paths_and_renames(
+    repo_dir: Path,
+    base_ref: str,
+    head_ref: str,
+) -> tuple[set[str], dict[str, str]]:
+    """Return `(changed_paths, file_renames_new_to_old)` between `base_ref` and `head_ref`.
+
+    Supports `head_ref == "WORKTREE"` to compare `base_ref` (e.g. `HEAD`) against uncommitted edits.
+    """
+    is_worktree = head_ref.upper() == "WORKTREE"
+    diff_args = ["diff", "--name-status", "-M", base_ref] if is_worktree else [
+        "diff", "--name-status", "-M", base_ref, head_ref
+    ]
+    out = _git_output(repo_dir, diff_args)
     paths: set[str] = set()
+    renames: dict[str, str] = {}
     for line in out.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
+        status = parts[0].strip()
         if len(parts) == 2:
             paths.add(parts[1].strip().replace("\\", "/"))
         elif len(parts) >= 3:
-            paths.add(parts[1].strip().replace("\\", "/"))
-            paths.add(parts[2].strip().replace("\\", "/"))
+            old_p = parts[1].strip().replace("\\", "/")
+            new_p = parts[2].strip().replace("\\", "/")
+            paths.add(old_p)
+            paths.add(new_p)
+            if status.startswith("R"):
+                renames[new_p] = old_p
+
+    if is_worktree:
+        # Include untracked non-ignored source files in working tree
+        untracked = _git_output(repo_dir, ["ls-files", "--others", "--exclude-standard"])
+        for ln in untracked.splitlines():
+            p = ln.strip().replace("\\", "/")
+            if p and Path(p).suffix.lower() in _SNAPSHOT_EXTENSIONS:
+                paths.add(p)
+
+    return paths, renames
+
+
+def get_git_changed_paths(repo_dir: Path, base_ref: str, head_ref: str) -> set[str]:
+    """Backwards-compatible wrapper returning only changed paths."""
+    paths, _ = get_git_changed_paths_and_renames(repo_dir, base_ref, head_ref)
     return paths
 
 
@@ -707,9 +821,9 @@ def materialize_git_snapshots(
     repo_dir: Path,
     base_ref: str,
     head_ref: str,
-) -> tuple[tempfile.TemporaryDirectory[str], Path, Path, set[str]]:
-    """Materialize filtered multi-language snapshots for two Git refs plus incremental changed paths."""
-    changed_paths = get_git_changed_paths(repo_dir, base_ref, head_ref)
+) -> tuple[tempfile.TemporaryDirectory[str], Path, Path, set[str], dict[str, str]]:
+    """Materialize filtered multi-language snapshots for two Git refs (or WORKTREE)."""
+    changed_paths, file_renames = get_git_changed_paths_and_renames(repo_dir, base_ref, head_ref)
     tmp = tempfile.TemporaryDirectory(prefix="pr_autopsy_git_")
     tmp_root = Path(tmp.name)
     before_dir = tmp_root / "before"
@@ -718,8 +832,11 @@ def materialize_git_snapshots(
     after_dir.mkdir(parents=True, exist_ok=True)
 
     _materialize_git_ref_batch(repo_dir, base_ref, before_dir, changed_paths=changed_paths)
-    _materialize_git_ref_batch(repo_dir, head_ref, after_dir, changed_paths=changed_paths)
-    return tmp, before_dir, after_dir, changed_paths
+    if head_ref.upper() == "WORKTREE":
+        _materialize_worktree_snapshot(repo_dir, after_dir, changed_paths=changed_paths)
+    else:
+        _materialize_git_ref_batch(repo_dir, head_ref, after_dir, changed_paths=changed_paths)
+    return tmp, before_dir, after_dir, changed_paths, file_renames
 
 
 def collect_test_literals(root_dir: Path) -> set[Any]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 from pr_autopsy.models import AutopsyReport, ExecutionDelta
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+DOCS_BASE_URI = "https://github.com/Ansel-Poiesis/pr-autopsy#detection-rules-pa001pa010--pa-dyn"
 
 RULE_META: dict[str, dict[str, str]] = {
     "PA001": {
@@ -59,9 +61,11 @@ RULE_META: dict[str, dict[str, str]] = {
 
 
 def module_import_path(module_relpath: str) -> str:
-    """Convert POSIX file path like `pkg/billing/rules.py` into dotted import `pkg.billing.rules`."""
+    """Convert POSIX file path like `src/pkg/billing/rules.py` into dotted import `pkg.billing.rules`."""
     p = Path(module_relpath)
     parts = list(p.with_suffix("").parts)
+    if len(parts) >= 2 and parts[0] == "src":
+        parts = parts[1:]
     if parts and parts[-1] == "__init__":
         parts = parts[:-1]
     return ".".join(parts) if parts else p.stem
@@ -101,13 +105,20 @@ def format_regression_test(delta: ExecutionDelta) -> str:
     )
 
 
+def _fingerprint(*parts: str) -> str:
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
 def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
     rules = [
         {
             "id": rid,
             "name": meta["name"],
             "shortDescription": {"text": meta["short"]},
+            "fullDescription": {"text": meta["short"]},
+            "helpUri": DOCS_BASE_URI,
             "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["correctness", "ai-pr-gate", "pr-autopsy"]},
         }
         for rid, meta in RULE_META.items()
     ]
@@ -121,15 +132,20 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for sig in report.cheat_signals:
         level = "error" if sig.severity == "high" else ("warning" if sig.severity == "medium" else "note")
+        rid = sig.rule_id if sig.rule_id in RULE_META else "PA001"
+        uri = sig.file_path.replace("\\", "/").lstrip("/")
         results.append(
             {
-                "ruleId": sig.rule_id if sig.rule_id in RULE_META else "PA001",
+                "ruleId": rid,
                 "level": level,
                 "message": {"text": f"[{sig.symbol}] {sig.summary} ({sig.explanation})"},
+                "partialFingerprints": {
+                    "primaryLocationLineHash": _fingerprint(rid, uri, sig.symbol, sig.summary)
+                },
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": sig.file_path},
+                            "artifactLocation": {"uri": uri},
                             "region": {"startLine": max(1, sig.line)},
                         }
                     }
@@ -148,6 +164,7 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
         if not delta.diverged:
             continue
         start_ln = fn_start_lines.get((delta.module_path, delta.target_symbol), 1)
+        uri = delta.module_path.replace("\\", "/").lstrip("/")
         results.append(
             {
                 "ruleId": "PA-DYN",
@@ -158,10 +175,15 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
                         f"BEFORE={delta.before.display_short()} -> AFTER={delta.after.display_short()}"
                     )
                 },
+                "partialFingerprints": {
+                    "primaryLocationLineHash": _fingerprint(
+                        "PA-DYN", uri, delta.target_symbol, delta.delta_kind, delta.inputs_repr
+                    )
+                },
                 "locations": [
                     {
                         "physicalLocation": {
-                            "artifactLocation": {"uri": delta.module_path},
+                            "artifactLocation": {"uri": uri},
                             "region": {"startLine": max(1, start_ln)},
                         }
                     }

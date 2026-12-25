@@ -171,6 +171,7 @@ def inspect_directories(
     python_executable: str | None = None,
     harvest_tests: str | None = None,
     only_paths: set[str] | None = None,
+    file_renames: dict[str, str] | None = None,
     repo_root_hint: Path | None = None,
 ) -> AutopsyReport:
     """Run the full PR-Autopsy v2.0 pipeline against two snapshot directories."""
@@ -193,10 +194,10 @@ def inspect_directories(
 
     # 1. Parse Python + TS/JS diffs
     py_changed_functions, total_py_files = parse_directory_pair(
-        before_dir, after_dir, only_paths=only_paths
+        before_dir, after_dir, only_paths=only_paths, file_renames=file_renames
     )
     ts_signals, ts_changed_functions, total_ts_files = scan_ts_js_directories(
-        before_dir, after_dir, only_paths=only_paths
+        before_dir, after_dir, only_paths=only_paths, file_renames=file_renames
     )
     changed_functions = [
         cf for cf in (py_changed_functions + ts_changed_functions) if not cfg.is_path_ignored(cf.module_path)
@@ -369,7 +370,7 @@ def inspect_git_repo(
 ) -> AutopsyReport:
     """Materialize two Git refs via `git archive` and run the full incremental PR-Autopsy pipeline."""
     repo_resolved = repo_dir.resolve()
-    tmp, before_dir, after_dir, changed_paths = materialize_git_snapshots(
+    tmp, before_dir, after_dir, changed_paths, file_renames = materialize_git_snapshots(
         repo_resolved, base_ref, head_ref
     )
     try:
@@ -391,6 +392,7 @@ def inspect_git_repo(
             python_executable=python_executable,
             harvest_tests=harvest_tests,
             only_paths=changed_paths,
+            file_renames=file_renames,
             repo_root_hint=repo_resolved,
         )
     finally:
