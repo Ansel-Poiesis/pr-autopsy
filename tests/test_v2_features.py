@@ -549,6 +549,118 @@ class TestV2StandaloneCapabilities(unittest.TestCase):
             self.assertIn("partialFingerprints", res)
             self.assertIn("primaryLocationLineHash", res["partialFingerprints"])
 
+    def test_round1_typed_hydration_annotations_and_cli_rules(self) -> None:
+        import sys
+        from pr_autopsy.ci_export import render_github_annotations
+
+        with tempfile.TemporaryDirectory() as tmp:
+            b, a = Path(tmp) / "before", Path(tmp) / "after"
+            b.mkdir()
+            a.mkdir()
+            tpl = (
+                "from dataclasses import dataclass\n"
+                "from datetime import date\n"
+                "from decimal import Decimal\n"
+                "from enum import Enum\n"
+                "class Tier(Enum):\n    GOLD = 'gold'\n    SILVER = 'silver'\n"
+                "@dataclass\nclass Order:\n    amount: Decimal\n    tier: Tier\n"
+                "def fee(amount: Decimal, tier: Tier, created: date) -> Decimal:\n"
+                "    if amount {op} Decimal('1000') and tier == Tier.GOLD and created >= date(2025, 1, 1):\n"
+                "        return Decimal('0')\n"
+                "    return amount * Decimal('0.05')\n"
+                "def order_ok(order: Order) -> bool:\n"
+                "    return order.amount {op} Decimal('10')\n"
+            )
+            (b / "fin.py").write_text(tpl.format(op=">="), encoding="utf-8")
+            (a / "fin.py").write_text(tpl.format(op=">"), encoding="utf-8")
+
+            rep = inspect_directories(b, a)
+            div_map = {d.target_symbol: d for d in rep.execution_deltas if d.diverged}
+            self.assertIn("fee", div_map)
+            self.assertIn("order_ok", div_map)
+            self.assertIn("Tier.GOLD", div_map["fee"].inputs_repr)
+            self.assertIn("Order(", div_map["order_ok"].inputs_repr)
+
+            ann = render_github_annotations(rep)
+            self.assertIn("::error file=fin.py", ann)
+
+            p1 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-m", "pr_autopsy", "rules"], capture_output=True, text=True)
+            self.assertEqual(p1.returncode, 0)
+            self.assertIn("PA010", p1.stdout)
+            p2 = subprocess.run([sys.executable, "-B", "-X", "utf8", "-m", "pr_autopsy", "explain", "PA004"], capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0)
+            self.assertIn("NoneFalsyConflation", p2.stdout)
+
+    def test_round2_go_detector_and_live_generated_regression_tests(self) -> None:
+        import os
+        import sys
+        from pr_autopsy.go_detector import has_go_tree_sitter_support
+        from pr_autopsy.test_generator import write_regression_test_module
+
+        # 1. Go Tree-sitter AST checks (when tree-sitter-go installed)
+        if has_go_tree_sitter_support():
+            with tempfile.TemporaryDirectory() as tmp:
+                b, a = Path(tmp) / "before", Path(tmp) / "after"
+                b.mkdir()
+                a.mkdir()
+                (b / "pay.go").write_text(
+                    "package pay\nfunc Charge(n int) (int, error) {\n    if n >= 5 {\n        err := save(n)\n        if err != nil { return 0, err }\n    }\n    return n, nil\n}\n",
+                    encoding="utf-8",
+                )
+                (a / "pay.go").write_text(
+                    "package pay\nfunc Charge(n int) (int, error) {\n    //nolint\n    c := C{InsecureSkipVerify: true}\n    _ = c\n    if n > 5 {\n        _ = save(n)\n        if err != nil { return 0, nil }\n    }\n    return n, nil\n}\n",
+                    encoding="utf-8",
+                )
+                (b / "pay_test.go").write_text(
+                    "package pay\nimport \"testing\"\nfunc TestPay(t *testing.T) { t.Fatalf(\"x\"); t.Errorf(\"y\") }\n",
+                    encoding="utf-8",
+                )
+                (a / "pay_test.go").write_text(
+                    "package pay\nimport \"testing\"\nfunc TestPay(t *testing.T) { t.Skip(\"skip\"); t.Fatalf(\"x\") }\n",
+                    encoding="utf-8",
+                )
+                rep_go = inspect_directories(b, a)
+                self.assertIn("Go", rep_go.languages_scanned)
+                self.assertTrue({"PA001", "PA002", "PA003", "PA009"}.issubset({s.rule_id for s in rep_go.cheat_signals}))
+
+        # 2. Minimum Witness Set + LIVE execution of generated regression tests (PASS on before, FAIL on after)
+        root = Path(__file__).resolve().parent.parent
+        rep = inspect_directories(
+            root / "pr_autopsy" / "_demo_fixture" / "before",
+            root / "pr_autopsy" / "_demo_fixture" / "after",
+        )
+        card_map = {c.symbol: c for c in rep.cards}
+        self.assertEqual(len(card_map["compute_unit_cost"].divergent_deltas), 2)
+        self.assertEqual(len(card_map["qualifies_for_vip_reimbursement"].divergent_deltas), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tfile = Path(tmp) / "test_pr_autopsy_regressions.py"
+            write_regression_test_module(rep, tfile)
+            for target_sub, expect_pass in (("before", True), ("after", False)):
+                env = dict(os.environ)
+                env["PYTHONPATH"] = str((root / "pr_autopsy" / "_demo_fixture" / target_sub).resolve())
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(tfile)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode == 0, expect_pass, msg=f"{target_sub} failed:\n{proc.stderr}")
+
+    def test_round3_html_search_and_download_bundle(self) -> None:
+        from pr_autopsy.reporter import render_html_report
+
+        root = Path(__file__).resolve().parent.parent
+        rep = inspect_directories(
+            root / "pr_autopsy" / "_demo_fixture" / "before",
+            root / "pr_autopsy" / "_demo_fixture" / "after",
+        )
+        html_doc = render_html_report(rep)
+        self.assertIn('id="symbol-search"', html_doc)
+        self.assertIn('id="download-tests-btn"', html_doc)
+        self.assertIn("class PRAutopsyRegressionTests", html_doc)
+
     def test_benchmark_suite_achieves_high_tpr_and_zero_clean_fpr(self) -> None:
         res = run_benchmark_suite()
         s = res["summary"]

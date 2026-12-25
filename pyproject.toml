@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pr-autopsy"
-version = "2.0.0"
+version = "2.3.0"
 description = "Counterfactual PR interrogator that catches AI-introduced silent regressions and test-gaming reward hacks via multi-language AST diffing and isolated differential execution."
 readme = "README.md"
 license = "MIT"
@@ -46,6 +46,10 @@ ts = [
     "tree-sitter-typescript>=0.23",
     "tree-sitter-javascript>=0.23",
 ]
+go = [
+    "tree-sitter>=0.23",
+    "tree-sitter-go>=0.23",
+]
 llm = [
     "openai>=1.0",
 ]
@@ -53,6 +57,7 @@ all = [
     "tree-sitter>=0.23",
     "tree-sitter-typescript>=0.23",
     "tree-sitter-javascript>=0.23",
+    "tree-sitter-go>=0.23",
     "openai>=1.0",
 ]
 dev = [

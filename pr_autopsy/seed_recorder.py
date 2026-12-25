@@ -20,6 +20,8 @@ from pr_autopsy.models import ChangedFunction
 
 _RECORDER_HARNESS = r'''
 import dataclasses
+import datetime
+import decimal
 import enum
 import inspect
 import json
@@ -27,6 +29,7 @@ import math
 import os
 import sys
 import unittest
+import uuid
 from pathlib import Path
 
 cfg = json.loads(sys.stdin.read())
@@ -48,6 +51,16 @@ def _to_json_safe(val, depth=0):
         return None, False
     if val is None or isinstance(val, (bool, int, str)):
         return val, True
+    if isinstance(val, decimal.Decimal):
+        return {"__py__": "decimal", "v": str(val)}, True
+    if isinstance(val, datetime.datetime):
+        return {"__py__": "datetime", "v": val.isoformat()}, True
+    if isinstance(val, datetime.date):
+        return {"__py__": "date", "v": val.isoformat()}, True
+    if isinstance(val, uuid.UUID):
+        return {"__py__": "uuid", "v": str(val)}, True
+    if isinstance(val, Path):
+        return {"__py__": "path", "v": str(val)}, True
     if isinstance(val, float):
         if math.isnan(val) or math.isinf(val):
             return None, False

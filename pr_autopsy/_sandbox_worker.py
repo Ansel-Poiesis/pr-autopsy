@@ -14,6 +14,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
+import datetime
+import decimal
+import enum
 import importlib
 import importlib.util
 import inspect
@@ -24,6 +28,8 @@ import os
 import sys
 import time
 import traceback
+import typing
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +129,16 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
         return repr(value)
     if value is None or isinstance(value, (bool, int, str)):
         return value
+    if isinstance(value, decimal.Decimal):
+        return {"__py__": "decimal", "v": str(value)}
+    if isinstance(value, datetime.datetime):
+        return {"__py__": "datetime", "v": value.isoformat()}
+    if isinstance(value, datetime.date):
+        return {"__py__": "date", "v": value.isoformat()}
+    if isinstance(value, uuid.UUID):
+        return {"__py__": "uuid", "v": str(value)}
+    if isinstance(value, enum.Enum):
+        return {"__enum__": f"{type(value).__qualname__}.{value.name}", "v": _json_safe(value.value, depth + 1)}
     if isinstance(value, float):
         if math.isnan(value):
             return {"__float__": "NaN"}
@@ -133,9 +149,143 @@ def _json_safe(value: Any, depth: int = 0) -> Any:
         return [_json_safe(v, depth + 1) for v in value]
     if isinstance(value, tuple):
         return {"__tuple__": [_json_safe(v, depth + 1) for v in value]}
+    if isinstance(value, (set, frozenset)):
+        return {"__set__": sorted((_json_safe(v, depth + 1) for v in value), key=repr)}
     if isinstance(value, dict):
         return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        try:
+            return {"__dataclass__": type(value).__qualname__, "fields": _json_safe(dataclasses.asdict(value), depth + 1)}
+        except Exception:
+            return {"__repr__": repr(value)}
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        try:
+            return {"__model__": type(value).__qualname__, "fields": _json_safe(value.model_dump(), depth + 1)}
+        except Exception:
+            return {"__repr__": repr(value)}
     return {"__repr__": repr(value)}
+
+
+def _decode_sentinel(value: Any) -> Any:
+    """Hydrate typed `{"__py__": ...}` sentinels back into real Python objects."""
+    if isinstance(value, dict):
+        if "__py__" in value:
+            kind = value["__py__"]
+            v = value.get("v")
+            try:
+                if kind == "decimal":
+                    return decimal.Decimal(str(v))
+                if kind == "datetime":
+                    return datetime.datetime.fromisoformat(str(v))
+                if kind == "date":
+                    return datetime.date.fromisoformat(str(v))
+                if kind == "uuid":
+                    return uuid.UUID(str(v))
+                if kind == "path":
+                    return Path(str(v))
+                if kind == "set":
+                    return set(_decode_sentinel(x) for x in (v or []))
+            except Exception:
+                return v
+        return {k: _decode_sentinel(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_decode_sentinel(v) for v in value]
+    return value
+
+
+def _unwrap_optional(ann: Any) -> Any:
+    origin = typing.get_origin(ann)
+    if origin is typing.Union or str(origin) == "<class 'types.UnionType'>":
+        args = [a for a in typing.get_args(ann) if a is not type(None)]
+        if len(args) == 1:
+            return args[0]
+    return ann
+
+
+def _coerce_value_to_hint(val: Any, ann: Any, depth: int = 0) -> Any:
+    """Best-effort hydration of synthesized values against live runtime type hints."""
+    if depth > 3 or val is None or ann is None or ann is inspect.Parameter.empty:
+        return val
+    target = _unwrap_optional(ann)
+    if not isinstance(target, type):
+        return val
+    if isinstance(val, target):
+        return val
+    try:
+        if target is decimal.Decimal and isinstance(val, (int, float, str)) and not isinstance(val, bool):
+            return decimal.Decimal(str(val))
+        if target is datetime.datetime and isinstance(val, str):
+            return datetime.datetime.fromisoformat(val)
+        if target is datetime.date and isinstance(val, str):
+            return datetime.date.fromisoformat(val)
+        if target is uuid.UUID and isinstance(val, str):
+            return uuid.UUID(val)
+        if issubclass(target, Path) and isinstance(val, str):
+            return target(val)
+        if issubclass(target, enum.Enum):
+            for member in target:
+                if member.value == val or member.name == val:
+                    return member
+            members = list(target)
+            if members:
+                return members[0]
+        if dataclasses.is_dataclass(target):
+            if isinstance(val, dict):
+                hints = typing.get_type_hints(target) if hasattr(target, "__annotations__") else {}
+                coerced = {
+                    f.name: _coerce_value_to_hint(val[f.name], hints.get(f.name), depth + 1)
+                    for f in dataclasses.fields(target)
+                    if f.name in val
+                }
+                return target(**coerced)
+            # Synthesize default instance when placeholder scalar was passed
+            field_vals: dict[str, Any] = {}
+            hints = typing.get_type_hints(target) if hasattr(target, "__annotations__") else {}
+            for f in dataclasses.fields(target):
+                if f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING:
+                    continue
+                ft = _unwrap_optional(hints.get(f.name))
+                if ft is int:
+                    field_vals[f.name] = 1
+                elif ft is float:
+                    field_vals[f.name] = 1.0
+                elif ft is str:
+                    field_vals[f.name] = "sample"
+                elif ft is bool:
+                    field_vals[f.name] = True
+                elif ft is decimal.Decimal:
+                    field_vals[f.name] = decimal.Decimal("10.00")
+                elif isinstance(ft, type) and issubclass(ft, enum.Enum):
+                    m = list(ft)
+                    if m:
+                        field_vals[f.name] = m[0]
+            return target(**field_vals)
+        if hasattr(target, "model_validate") and isinstance(val, dict):
+            return target.model_validate(val)
+    except Exception:
+        return val
+    return val
+
+
+def _hydrate_call_inputs(fn: Any, args: list[Any], kwargs: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
+    decoded_args = [_decode_sentinel(a) for a in args]
+    decoded_kwargs = {k: _decode_sentinel(v) for k, v in kwargs.items()}
+    try:
+        hints = typing.get_type_hints(fn)
+        sig = inspect.signature(fn)
+    except Exception:
+        return decoded_args, decoded_kwargs
+
+    param_list = list(sig.parameters.values())
+    hydrated_args = [
+        _coerce_value_to_hint(val, hints.get(param_list[i].name)) if i < len(param_list) else val
+        for i, val in enumerate(decoded_args)
+    ]
+    hydrated_kwargs = {
+        k: _coerce_value_to_hint(v, hints.get(k))
+        for k, v in decoded_kwargs.items()
+    }
+    return hydrated_args, hydrated_kwargs
 
 
 def _load_target_module(root_dir: str, module_relpath: str) -> Any:
@@ -188,13 +338,14 @@ def _resolve_callable(module: Any, qualname: str, init_kwargs: dict[str, Any] | 
     if isinstance(raw_attr, (staticmethod, classmethod)):
         return getattr(obj, method_name)
 
-    kw = dict(init_kwargs or {})
+    kw = {k: _decode_sentinel(v) for k, v in (init_kwargs or {}).items()}
     if kw:
         try:
+            hints = typing.get_type_hints(obj.__init__) if hasattr(obj, "__init__") else {}
             sig = inspect.signature(obj)
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             if not has_varkw:
-                kw = {k: v for k, v in kw.items() if k in sig.parameters}
+                kw = {k: _coerce_value_to_hint(v, hints.get(k)) for k, v in kw.items() if k in sig.parameters}
         except Exception:
             pass
         instance = obj(**kw)
@@ -223,6 +374,57 @@ def _invoke_callable(
     return res
 
 
+def _py_code_repr(val: Any, depth: int = 0) -> str:
+    """Format a hydrated Python object as clean, executable Python syntax."""
+    if depth > 4:
+        return repr(val)
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return repr(val)
+    if isinstance(val, decimal.Decimal):
+        return f"Decimal({str(val)!r})"
+    if isinstance(val, datetime.datetime):
+        return f"datetime.fromisoformat({val.isoformat()!r})"
+    if isinstance(val, datetime.date):
+        return f"date.fromisoformat({val.isoformat()!r})"
+    if isinstance(val, uuid.UUID):
+        return f"UUID({str(val)!r})"
+    if isinstance(val, Path):
+        return f"Path({str(val)!r})"
+    if isinstance(val, enum.Enum):
+        return f"{type(val).__name__}.{val.name}"
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        parts = [f"{f.name}={_py_code_repr(getattr(val, f.name), depth + 1)}" for f in dataclasses.fields(val)]
+        return f"{type(val).__name__}({', '.join(parts)})"
+    if isinstance(val, list):
+        return "[" + ", ".join(_py_code_repr(x, depth + 1) for x in val) + "]"
+    if isinstance(val, tuple):
+        if len(val) == 1:
+            return f"({_py_code_repr(val[0], depth + 1)},)"
+        return "(" + ", ".join(_py_code_repr(x, depth + 1) for x in val) + ")"
+    if isinstance(val, set):
+        if not val:
+            return "set()"
+        return "{" + ", ".join(_py_code_repr(x, depth + 1) for x in sorted(val, key=repr)) + "}"
+    if isinstance(val, dict):
+        return "{" + ", ".join(f"{k!r}: {_py_code_repr(v, depth + 1)}" for k, v in val.items()) + "}"
+    return repr(val)
+
+
+def _format_hydrated_call(
+    qualname: str,
+    init_kwargs: dict[str, Any],
+    call_args: list[Any],
+    call_kwargs: dict[str, Any],
+) -> str:
+    parts = [_py_code_repr(a) for a in call_args]
+    parts.extend(f"{k}={_py_code_repr(v)}" for k, v in call_kwargs.items())
+    if init_kwargs and "." in qualname:
+        cls_name, method_name = qualname.split(".", 1)
+        init_parts = [f"{k}={_py_code_repr(v)}" for k, v in init_kwargs.items()]
+        return f"{cls_name}({', '.join(init_parts)}).{method_name}({', '.join(parts)})"
+    return f"{qualname}({', '.join(parts)})"
+
+
 def _execute_case(
     module: Any,
     qualname: str,
@@ -238,6 +440,7 @@ def _execute_case(
     call_init = copy.deepcopy(init_kwargs)
     buf_out = io.StringIO()
     buf_err = io.StringIO()
+    hydrated_call: str | None = None
     t0 = time.perf_counter()
 
     try:
@@ -246,6 +449,9 @@ def _execute_case(
                 _WALL_ACTIVE = True
             try:
                 fn = _resolve_callable(module, qualname, call_init)
+                call_args, call_kwargs = _hydrate_call_inputs(fn, call_args, call_kwargs)
+                decoded_init = {k: _decode_sentinel(v) for k, v in call_init.items()}
+                hydrated_call = _format_hydrated_call(qualname, decoded_init, call_args, call_kwargs)
                 result = _invoke_callable(fn, call_args, call_kwargs, loop=loop)
             finally:
                 _WALL_ACTIVE = False
@@ -254,12 +460,13 @@ def _execute_case(
         post_args.update({k: repr(v) for k, v in call_kwargs.items()})
         return {
             "status": "ok",
-            "return_repr": repr(result),
+            "return_repr": _py_code_repr(result),
             "return_type": type(result).__qualname__,
             "return_json": _json_safe(result),
             "exception_type": None,
             "exception_message": None,
             "post_args_repr": post_args,
+            "hydrated_call_repr": hydrated_call,
             "duration_ms": round(elapsed_ms, 3),
         }
     except SandboxViolationError as exc:
@@ -272,6 +479,7 @@ def _execute_case(
             "exception_type": type(exc).__qualname__,
             "exception_message": str(exc),
             "post_args_repr": {},
+            "hydrated_call_repr": hydrated_call,
             "duration_ms": round(elapsed_ms, 3),
         }
     except BaseException as exc:  # noqa: BLE001
@@ -286,6 +494,7 @@ def _execute_case(
             "exception_type": type(exc).__qualname__,
             "exception_message": str(exc),
             "post_args_repr": {},
+            "hydrated_call_repr": hydrated_call,
             "duration_ms": round(elapsed_ms, 3),
         }
 

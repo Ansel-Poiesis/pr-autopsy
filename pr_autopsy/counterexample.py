@@ -226,6 +226,18 @@ def _default_baseline_value(param: ParameterSpec) -> Any:
         if "region" in lname or "city" in lname:
             return "CN-STANDARD"
         return "sample"
+    if btype in {"decimal", "decimal.decimal"}:
+        return {"__py__": "decimal", "v": "100.00"}
+    if btype in {"datetime", "datetime.datetime"}:
+        return {"__py__": "datetime", "v": "2026-06-15T12:00:00"}
+    if btype in {"date", "datetime.date"}:
+        return {"__py__": "date", "v": "2026-06-15"}
+    if btype in {"uuid", "uuid.uuid"}:
+        return {"__py__": "uuid", "v": "12345678-1234-5678-1234-567812345678"}
+    if btype in {"path", "pathlib.path"}:
+        return {"__py__": "path", "v": "sample.txt"}
+    if btype.startswith(("set[", "frozenset[")) or btype in {"set", "frozenset"}:
+        return {"__py__": "set", "v": [1, 2]}
     if btype.startswith("list") or btype.endswith("[]"):
         return [1, 2, 3]
     if btype.startswith("dict") or btype.startswith("record<"):
@@ -272,6 +284,19 @@ def _edge_values_for_param(param: ParameterSpec) -> list[tuple[Any, str]]:
         edges.append(("", f"Empty string on `{param.name}`"))
     elif btype in {"bool", "boolean"}:
         edges.extend([(False, f"False branch on `{param.name}`"), (True, f"True branch on `{param.name}`")])
+    elif btype in {"decimal", "decimal.decimal"}:
+        edges.extend(
+            [
+                ({"__py__": "decimal", "v": "0"}, f"Zero Decimal on `{param.name}`"),
+                ({"__py__": "decimal", "v": "-1.00"}, f"Negative Decimal on `{param.name}`"),
+            ]
+        )
+    elif btype in {"datetime", "datetime.datetime"}:
+        edges.append(({"__py__": "datetime", "v": "2020-01-01T00:00:00"}, f"Historical datetime on `{param.name}`"))
+    elif btype in {"date", "datetime.date"}:
+        edges.append(({"__py__": "date", "v": "2020-01-01"}, f"Historical date on `{param.name}`"))
+    elif btype.startswith(("set[", "frozenset[")) or btype in {"set", "frozenset"}:
+        edges.append(({"__py__": "set", "v": []}, f"Empty set on `{param.name}`"))
     elif btype.startswith("list") or btype.endswith("[]"):
         edges.append(([], f"Empty list on `{param.name}`"))
     elif btype.startswith("dict"):
@@ -314,10 +339,28 @@ def _extract_ast_probes(
         for node in ast.walk(tree):
             if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
                 left, right = node.left, node.comparators[0]
+
+                def _unwrap_const(expr: ast.AST) -> tuple[bool, Any]:
+                    if isinstance(expr, ast.Constant):
+                        return True, expr.value
+                    if (
+                        isinstance(expr, ast.Call)
+                        and isinstance(expr.func, ast.Name)
+                        and expr.func.id == "Decimal"
+                        and len(expr.args) == 1
+                        and isinstance(expr.args[0], ast.Constant)
+                    ):
+                        raw = expr.args[0].value
+                        try:
+                            return True, float(raw) if "." in str(raw) else int(raw)
+                        except Exception:
+                            return False, None
+                    return _resolve_bound(expr)
+
                 target: str | None = None
                 const_val: Any = None
-                ok_r, val_r = _resolve_bound(right)
-                ok_l, val_l = _resolve_bound(left)
+                ok_r, val_r = _unwrap_const(right)
+                ok_l, val_l = _unwrap_const(left)
                 if isinstance(left, ast.Name) and left.id in param_names and ok_r:
                     target = left.id
                     const_val = val_r
@@ -606,7 +649,9 @@ def synthesize_counterexamples_split(
     for pname, value_list in ast_probes.items():
         target_btype = _base_type(param_by_name[pname].annotation)
         for val, rationale in value_list:
-            if target_btype == "float" and isinstance(val, int) and not isinstance(val, bool):
+            if target_btype in {"decimal", "decimal.decimal"} and isinstance(val, (int, float)) and not isinstance(val, bool):
+                val = {"__py__": "decimal", "v": str(val)}
+            elif target_btype == "float" and isinstance(val, int) and not isinstance(val, bool):
                 val = float(val)
             case = dict(baseline)
             case[pname] = val

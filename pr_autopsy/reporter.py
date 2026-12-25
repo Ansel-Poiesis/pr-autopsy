@@ -13,6 +13,7 @@ from rich.text import Text
 
 from pr_autopsy.ci_export import format_regression_test
 from pr_autopsy.models import AutopsyReport, BehaviorDiffCard
+from pr_autopsy.test_generator import generate_regression_test_module
 
 _VERDICT_STYLES = {
     "BLOCK": "bold white on red3",
@@ -35,6 +36,7 @@ _LANG_BADGE = {
     "python": "PY",
     "typescript": "TS",
     "javascript": "JS",
+    "go": "GO",
 }
 
 
@@ -218,7 +220,10 @@ def _render_card_section(card: BehaviorDiffCard, idx: int) -> str:
         else f"{len(card.silent_lie_signals)} test alerts"
     )
 
-    return f"""<section class="symbol-row" id="sym-{idx}" data-verdict="{verdict_cls}" data-diverged="{str(has_div).lower()}" data-ast="{str(has_ast).lower()}" data-swallow="{str(has_swallow).lower()}">
+    search_haystack = f"{card.symbol} {card.module_path} {lang_code} " + " ".join(
+        s.rule_id for s in card.silent_lie_signals
+    )
+    return f"""<section class="symbol-row" id="sym-{idx}" data-verdict="{verdict_cls}" data-lang="{_esc(card.language)}" data-search="{_esc(search_haystack.lower())}" data-diverged="{str(has_div).lower()}" data-ast="{str(has_ast).lower()}" data-swallow="{str(has_swallow).lower()}">
   <div class="symbol-head">
     <div class="symbol-title-group">
       <span class="verdict-pill verdict-{verdict_cls}">{_esc(card.verdict)}</span>
@@ -275,6 +280,17 @@ def render_html_report(report: AutopsyReport) -> str:
     </table>
   </div>
 </section>"""
+
+    py_has_divs = any(c.language == "python" and c.divergent_deltas for c in report.cards)
+    regression_py_json = json.dumps(
+        generate_regression_test_module(report) if py_has_divs else "",
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
+    download_btn_html = (
+        '<button type="button" class="filter-btn download-btn" id="download-tests-btn">Download tests (.py)</button>'
+        if py_has_divs
+        else ""
+    )
 
     report_meta_json = json.dumps(
         {
@@ -406,7 +422,28 @@ def render_html_report(report: AutopsyReport) -> str:
   .filter-group {{
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
+  }}
+  .search-box {{
+    font-family: var(--sans);
+    font-size: 14px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--ink);
+    min-width: 210px;
+    max-width: 100%;
+  }}
+  .search-box:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }}
+  .download-btn {{
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
   }}
   .filter-btn, .diff-toggle, .copy-btn {{
     font-family: var(--sans);
@@ -627,6 +664,8 @@ def render_html_report(report: AutopsyReport) -> str:
       <button type="button" class="filter-btn" data-filter="diverged">Diverged Only</button>
       <button type="button" class="filter-btn" data-filter="ast">AST Signals</button>
       <button type="button" class="filter-btn" data-filter="swallow">Swallowed Exceptions</button>
+      <input type="search" id="symbol-search" class="search-box" placeholder="Filter symbol, file, or rule..." aria-label="Filter symbols">
+      {download_btn_html}
     </div>
     <div class="ref-line">{_esc(report.executive_summary)}</div>
   </div>
@@ -641,20 +680,52 @@ def render_html_report(report: AutopsyReport) -> str:
 </main>
 <script>
 const REPORT_META = {report_meta_json};
-document.querySelectorAll('.filter-btn').forEach((btn) => {{
+const REGRESSION_PY = {regression_py_json};
+let activeMode = 'all';
+let activeQuery = '';
+
+function applyFilters() {{
+  document.querySelectorAll('.symbol-row').forEach((row) => {{
+    const modeOk = activeMode === 'all'
+      || (activeMode === 'diverged' && row.dataset.diverged === 'true')
+      || (activeMode === 'ast' && row.dataset.ast === 'true')
+      || (activeMode === 'swallow' && row.dataset.swallow === 'true');
+    const qOk = !activeQuery || (row.dataset.search || '').includes(activeQuery);
+    row.hidden = !(modeOk && qOk);
+  }});
+}}
+
+document.querySelectorAll('.filter-btn[data-filter]').forEach((btn) => {{
   btn.addEventListener('click', () => {{
-    document.querySelectorAll('.filter-btn').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.filter-btn[data-filter]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    const mode = btn.dataset.filter;
-    document.querySelectorAll('.symbol-row').forEach((row) => {{
-      const show = mode === 'all'
-        || (mode === 'diverged' && row.dataset.diverged === 'true')
-        || (mode === 'ast' && row.dataset.ast === 'true')
-        || (mode === 'swallow' && row.dataset.swallow === 'true');
-      row.hidden = !show;
-    }});
+    activeMode = btn.dataset.filter || 'all';
+    applyFilters();
   }});
 }});
+
+const searchInput = document.getElementById('symbol-search');
+if (searchInput) {{
+  searchInput.addEventListener('input', () => {{
+    activeQuery = searchInput.value.trim().toLowerCase();
+    applyFilters();
+  }});
+}}
+
+const dlBtn = document.getElementById('download-tests-btn');
+if (dlBtn && REGRESSION_PY) {{
+  dlBtn.addEventListener('click', () => {{
+    const blob = new Blob([REGRESSION_PY], {{ type: 'text/x-python;charset=utf-8' }});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'test_pr_autopsy_regressions.py';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }});
+}}
 document.querySelectorAll('.diff-toggle').forEach((btn) => {{
   btn.addEventListener('click', () => {{
     const target = document.getElementById(btn.dataset.target);

@@ -1,4 +1,4 @@
-"""Typer CLI entry points for PR-Autopsy v2.0 (`demo`, `inspect`, `init`, `benchmark`, `mcp`)."""
+"""Typer CLI entry points for PR-Autopsy v2.3 (`demo`, `inspect`, `init`, `rules`, `explain`, `benchmark`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,21 @@ from typing import Optional
 import typer
 from rich.console import Console
 
-from pr_autopsy.ci_export import write_pr_comment_markdown, write_sarif_report
+from pr_autopsy.ci_export import (
+    RULE_META,
+    render_github_annotations,
+    write_pr_comment_markdown,
+    write_sarif_report,
+)
 from pr_autopsy.config import write_default_config
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
 from pr_autopsy.mcp_server import serve_stdio
 from pr_autopsy.reporter import render_terminal_report, write_html_report, write_json_report
+from pr_autopsy.test_generator import write_regression_test_module
 
 app = typer.Typer(
     name="pr-autopsy",
-    help="PR-Autopsy v2.0 — Counterfactual PR interrogator catching AI silent regressions & test-gaming reward hacks.",
+    help="PR-Autopsy v2.3 — Counterfactual PR interrogator catching AI silent regressions & test-gaming reward hacks.",
     add_completion=False,
 )
 console = Console(width=120 if not sys.stdout.isatty() else None)
@@ -76,6 +82,11 @@ def demo(
     pr_comment_out: Optional[Path] = typer.Option(
         None, "--pr-comment", help="Optional output path for GitHub PR Markdown comment."
     ),
+    tests_out: Optional[Path] = typer.Option(
+        None,
+        "--tests-out",
+        help="Optional output path for an executable unittest/pytest regression test file.",
+    ),
     harvest_tests: str = typer.Option(
         "auto", "--harvest-tests", help="Runtime test seed harvesting mode: off | auto | unittest | pytest."
     ),
@@ -112,6 +123,10 @@ def demo(
     if json_out is not None:
         write_json_report(report, json_out)
         console.print(f"[dim]JSON report saved:[/dim] {json_out}")
+
+    if tests_out is not None:
+        write_regression_test_module(report, tests_out)
+        console.print(f"[dim]Executable regression tests saved:[/dim] {tests_out}")
 
     if fail_on_block and report.verdict == "BLOCK":
         raise typer.Exit(code=2)
@@ -165,6 +180,11 @@ def inspect(
     pr_comment_out: Optional[Path] = typer.Option(
         None, "--pr-comment", help="Optional path to write GitHub PR Markdown comment."
     ),
+    tests_out: Optional[Path] = typer.Option(
+        None,
+        "--tests-out",
+        help="Optional path to export an executable unittest/pytest regression test file locking baseline behavior.",
+    ),
     max_cases: Optional[int] = typer.Option(
         None, "--max-cases", min=1, max=64, help="Maximum counterexamples per modified function."
     ),
@@ -176,6 +196,11 @@ def inspect(
     ),
     use_llm: bool = typer.Option(
         False, "--use-llm", help="Enable sandbox-verified OpenAI counterexample probes (requires OPENAI_API_KEY)."
+    ),
+    github_annotations: bool = typer.Option(
+        False,
+        "--github-annotations",
+        help="Emit GitHub Actions ::error/::warning inline diff annotations to stdout.",
     ),
     fail_on_block: bool = typer.Option(
         False, "--fail-on-block", help="Exit with code 2 when verdict is BLOCK."
@@ -236,8 +261,55 @@ def inspect(
         write_pr_comment_markdown(report, pr_comment_out)
         console.print(f"[dim]PR comment Markdown saved:[/dim] {pr_comment_out}")
 
+    if tests_out is not None:
+        write_regression_test_module(report, tests_out)
+        console.print(f"[dim]Executable regression tests saved:[/dim] {tests_out}")
+
+    if github_annotations:
+        ann = render_github_annotations(report)
+        if ann:
+            print(ann, flush=True)
+
     if fail_on_block and report.verdict == "BLOCK":
         raise typer.Exit(code=2)
+
+
+@app.command()
+def rules() -> None:
+    """List all built-in PR-Autopsy static and dynamic detection rules."""
+    from rich.table import Table
+
+    tbl = Table(title="PR-Autopsy Detection Rules (PA001-PA010 + PA-DYN)", expand=True)
+    tbl.add_column("Rule", style="bold red", width=7, no_wrap=True)
+    tbl.add_column("Name", style="bold", width=26)
+    tbl.add_column("Languages", style="cyan", width=22)
+    tbl.add_column("Description")
+    for rid, meta in RULE_META.items():
+        tbl.add_row(rid, meta["name"], meta.get("languages", "Python"), meta["short"])
+    console.print(tbl)
+
+
+@app.command()
+def explain(
+    rule_id: str = typer.Argument(..., help="Rule ID to explain (e.g. PA001, PA004, PA-DYN)."),
+) -> None:
+    """Show detailed rationale, bad/good examples, and inline suppression syntax for a rule."""
+    from rich.panel import Panel
+
+    key = rule_id.strip().upper()
+    meta = RULE_META.get(key)
+    if meta is None:
+        console.print(f"[bold red]Unknown rule '{rule_id}'. Run `pr-autopsy rules` to list all rules.[/bold red]")
+        raise typer.Exit(code=1)
+    body = (
+        f"[bold]Name:[/bold] {meta['name']}\n"
+        f"[bold]Languages:[/bold] {meta.get('languages', 'Python')}\n"
+        f"[bold]Summary:[/bold] {meta['short']}\n\n"
+        f"[bold red]Suspicious pattern:[/bold red]\n{meta.get('bad', '')}\n\n"
+        f"[bold green]Preferred pattern:[/bold green]\n{meta.get('good', '')}\n\n"
+        f"[bold cyan]Justified exemption:[/bold cyan]\n{meta.get('allow', '')}"
+    )
+    console.print(Panel(body, title=f"PR-Autopsy Rule {key}", border_style="cyan"))
 
 
 @app.command()

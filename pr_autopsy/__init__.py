@@ -1,4 +1,4 @@
-"""PR-Autopsy v2.0 — Counterfactual PR interrogator catching AI silent regressions & reward hacks."""
+"""PR-Autopsy v2.3 — Counterfactual PR interrogator catching AI silent regressions & reward hacks."""
 
 from pr_autopsy.config import AutopsyConfig, load_config
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
@@ -13,7 +13,7 @@ from pr_autopsy.models import (
     SuppressedSignal,
 )
 
-__version__ = "2.0.0"
+__version__ = "2.3.0"
 
 __all__ = [
     "__version__",

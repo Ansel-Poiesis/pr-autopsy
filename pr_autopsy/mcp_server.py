@@ -11,7 +11,7 @@ from typing import Any, Optional, TextIO
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
 
 SERVER_NAME = "pr-autopsy"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.3.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
@@ -70,7 +70,7 @@ TOOLS: list[dict[str, Any]] = [
                 "filename": {
                     "type": "string",
                     "default": "snippet.py",
-                    "description": "Virtual filename (.py, .ts, .tsx, .js, or .mjs).",
+                    "description": "Virtual filename (.py, .ts, .tsx, .js, .mjs, or .go).",
                 },
                 "max_cases": {"type": "integer", "minimum": 1, "maximum": 24, "default": 10},
             },

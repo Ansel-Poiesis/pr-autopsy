@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 Severity = Literal["high", "medium", "low"]
 Verdict = Literal["BLOCK", "WARN", "PASS"]
 ChangeType = Literal["modified", "added", "deleted"]
-Language = Literal["python", "typescript", "javascript"]
+Language = Literal["python", "typescript", "javascript", "go"]
 GeneratorKind = Literal[
     "ast_boundary",
     "type_edge",
@@ -117,6 +117,34 @@ class SuppressedSignal(BaseModel):
     source: Literal["inline_comment", "config_disabled", "config_ignore_path"] = "inline_comment"
 
 
+def format_value_expr(value: Any) -> str:
+    """Format a Python/TS counterexample value (including typed sentinels) as clean code."""
+    if isinstance(value, dict):
+        if "__py__" in value:
+            kind = value["__py__"]
+            v = value.get("v")
+            if kind == "decimal":
+                return f"Decimal({v!r})"
+            if kind == "datetime":
+                return f"datetime.fromisoformat({v!r})"
+            if kind == "date":
+                return f"date.fromisoformat({v!r})"
+            if kind == "uuid":
+                return f"UUID({v!r})"
+            if kind == "path":
+                return f"Path({v!r})"
+            if kind == "set":
+                items = ", ".join(format_value_expr(x) for x in (v or []))
+                return f"{{{items}}}" if items else "set()"
+        if value.get("__js__") == "undefined":
+            return "undefined"
+        pairs = ", ".join(f"{k!r}: {format_value_expr(v)}" for k, v in value.items())
+        return f"{{{pairs}}}"
+    if isinstance(value, list):
+        return "[" + ", ".join(format_value_expr(x) for x in value) + "]"
+    return repr(value)
+
+
 class CounterExample(BaseModel):
     """A concrete input synthesized to interrogate before-vs-after behavior."""
 
@@ -131,11 +159,11 @@ class CounterExample(BaseModel):
     generator: GeneratorKind = "ast_boundary"
 
     def format_call(self) -> str:
-        parts = [repr(a) for a in self.args]
-        parts.extend(f"{k}={v!r}" for k, v in self.kwargs.items())
+        parts = [format_value_expr(a) for a in self.args]
+        parts.extend(f"{k}={format_value_expr(v)}" for k, v in self.kwargs.items())
         if self.init_kwargs and "." in self.target_symbol:
             cls_name, method_name = self.target_symbol.split(".", 1)
-            init_parts = [f"{k}={v!r}" for k, v in self.init_kwargs.items()]
+            init_parts = [f"{k}={format_value_expr(v)}" for k, v in self.init_kwargs.items()]
             return f"{cls_name}({', '.join(init_parts)}).{method_name}({', '.join(parts)})"
         return f"{self.target_symbol}({', '.join(parts)})"
 
@@ -150,6 +178,7 @@ class ExecutionOutcome(BaseModel):
     exception_type: str | None = None
     exception_message: str | None = None
     post_args_repr: dict[str, str] = Field(default_factory=dict)
+    hydrated_call_repr: str | None = None
     duration_ms: float = 0.0
 
     def display_short(self) -> str:

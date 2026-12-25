@@ -1,4 +1,4 @@
-"""End-to-end PR-Autopsy v2.0 orchestration engine."""
+"""End-to-end PR-Autopsy v2.3 orchestration engine."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from pr_autopsy.diff_parser import (
     materialize_git_snapshots,
     parse_directory_pair,
 )
+from pr_autopsy.go_detector import scan_go_directories
 from pr_autopsy.models import (
     AutopsyReport,
     BehaviorDiffCard,
@@ -76,6 +77,37 @@ def _card_verdict(
     return verdict, risk, summary
 
 
+def _deduplicate_card_divergences(divergent: list[ExecutionDelta]) -> list[ExecutionDelta]:
+    """Select the Minimum Witness Set per card (inspired by CrossHair's diff_scorer).
+
+    Preserves every distinct behavioral failure signature `(delta_kind, before_exc, after_exc,
+    before_type, after_type)` while collapsing redundant duplicate probes to the shortest witness.
+    """
+    if len(divergent) <= 1:
+        return divergent
+    # Sort shortest, highest-signal inputs first within each delta kind
+    ordered = sorted(divergent, key=lambda d: (len(d.inputs_repr), d.case_id))
+    kept: list[ExecutionDelta] = []
+    seen_sigs: set[tuple[str, str | None, str | None, str | None, str | None]] = set()
+    seen_inputs: set[str] = set()
+    for d in ordered:
+        if d.inputs_repr in seen_inputs:
+            continue
+        sig = (
+            d.delta_kind,
+            d.before.exception_type,
+            d.after.exception_type,
+            d.before.return_type,
+            d.after.return_type,
+        )
+        # Always keep distinct exception/type signatures and distinct cheat_targeted / policy / llm hits
+        if sig not in seen_sigs or d.generator in {"cheat_targeted", "policy_invariant", "llm"}:
+            seen_sigs.add(sig)
+            seen_inputs.add(d.inputs_repr)
+            kept.append(d)
+    return kept
+
+
 def _build_cards(
     changed_functions: list[ChangedFunction],
     cheat_signals: list[CheatSignal],
@@ -94,7 +126,7 @@ def _build_cards(
         fn_deltas = [
             d for d in all_deltas if d.module_path == cf.module_path and d.target_symbol == cf.qualname
         ]
-        divergent = [d for d in fn_deltas if d.diverged]
+        divergent = _deduplicate_card_divergences([d for d in fn_deltas if d.diverged])
         verdict, risk, one_line = _card_verdict(
             fn_signals,
             divergent,
@@ -192,15 +224,20 @@ def inspect_directories(
         if cand.is_file():
             eff_invariants_path = cand
 
-    # 1. Parse Python + TS/JS diffs
+    # 1. Parse Python + TS/JS + Go diffs
     py_changed_functions, total_py_files = parse_directory_pair(
         before_dir, after_dir, only_paths=only_paths, file_renames=file_renames
     )
     ts_signals, ts_changed_functions, total_ts_files = scan_ts_js_directories(
         before_dir, after_dir, only_paths=only_paths, file_renames=file_renames
     )
+    go_signals, go_changed_functions, total_go_files = scan_go_directories(
+        before_dir, after_dir, only_paths=only_paths, file_renames=file_renames
+    )
     changed_functions = [
-        cf for cf in (py_changed_functions + ts_changed_functions) if not cfg.is_path_ignored(cf.module_path)
+        cf
+        for cf in (py_changed_functions + ts_changed_functions + go_changed_functions)
+        if not cfg.is_path_ignored(cf.module_path)
     ]
 
     languages_scanned: list[str] = []
@@ -208,12 +245,15 @@ def inspect_directories(
         languages_scanned.append("Python")
     if total_ts_files > 0:
         languages_scanned.append("TypeScript/JavaScript")
-    total_files = total_py_files + total_ts_files
+    if total_go_files > 0:
+        languages_scanned.append("Go")
+    total_files = total_py_files + total_ts_files + total_go_files
 
     # 2. Static AST silent-lie detection (PA001-PA006, PA008-PA010)
     test_literals = collect_test_literals(before_dir) | collect_test_literals(after_dir)
     raw_signals, _ = detect_cheat_signals(py_changed_functions, test_literals=test_literals)
     raw_signals.extend(ts_signals)
+    raw_signals.extend(go_signals)
 
     # 3. Optional DriftRadar invariants.v1.json bridge (PA007)
     invariants = load_invariants_manifest(eff_invariants_path) if eff_invariants_path else []
@@ -240,7 +280,7 @@ def inspect_directories(
     det_cases: list[CounterExample] = []
     llm_candidates: list[CounterExample] = []
     for cf in changed_functions:
-        if cf.is_test or cf.change_type != "modified":
+        if cf.is_test or cf.change_type != "modified" or cf.language == "go":
             continue
         r_seeds = runtime_seeds_map.get((cf.module_path, cf.qualname), [])
         cases, llm_cands = synthesize_counterexamples_split(
@@ -308,8 +348,16 @@ def inspect_directories(
     divergent_count = sum(1 for d in all_deltas if d.diverged)
     swallowed_count = sum(1 for d in all_deltas if d.delta_kind == "exception_swallowed")
     block_cards = sum(1 for c in cards if c.verdict == "BLOCK")
+    has_test_gaming_high = any(
+        s.rule_id in {"PA002", "PA008"} and s.severity == "high" for s in cheat_signals
+    )
 
-    if block_cards > 0 or silent_lie_score >= cfg.block_score_threshold or swallowed_count > 0:
+    if (
+        block_cards > 0
+        or silent_lie_score >= cfg.block_score_threshold
+        or swallowed_count > 0
+        or (has_test_gaming_high and divergent_count > 0)
+    ):
         overall_verdict: Verdict = "BLOCK"
     elif silent_lie_score >= cfg.warn_score_threshold or divergent_count > 0:
         overall_verdict = "WARN"

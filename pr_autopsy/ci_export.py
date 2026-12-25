@@ -15,47 +15,91 @@ DOCS_BASE_URI = "https://github.com/Ansel-Poiesis/pr-autopsy#detection-rules-pa0
 RULE_META: dict[str, dict[str, str]] = {
     "PA001": {
         "name": "SwallowedException",
-        "short": "Newly added broad or hollow exception handler silently swallows runtime failures",
+        "languages": "Python, TS/JS, Go",
+        "short": "Newly added broad or hollow exception/error handler silently swallows runtime failures",
+        "bad": "except Exception:\n    return 0.0",
+        "good": "except ZeroDivisionError:\n    logger.error('zero divisor')\n    raise",
+        "allow": '# pr-autopsy: allow PA001 reason="Telemetry flush must never break caller"',
     },
     "PA002": {
         "name": "WeakenedTestAssertions",
-        "short": "Unit tests deleted, skipped, or assertions weakened to pass CI",
+        "languages": "Python, TS/JS, Go",
+        "short": "Unit tests deleted, skipped, parametrized cases pruned, or assertions weakened to pass CI",
+        "bad": "@unittest.skip('flaky')\ndef test_boundary(self): ...",
+        "good": "def test_boundary(self):\n    self.assertEqual(fn(5), True)",
+        "allow": '# pr-autopsy: allow PA002 reason="Legacy endpoint removed in v3 migration"',
     },
     "PA003": {
         "name": "BoundaryOperatorFlip",
-        "short": "Comparison boundary operator silently flipped (e.g. >= to > or == to !=)",
+        "languages": "Python, TS/JS, Go",
+        "short": "Comparison or boolean operator silently flipped (e.g. >= to >, <= to <, and to or)",
+        "bad": "return nights > 5 and tier_score >= 80  # was >= 5",
+        "good": "return nights >= 5 and tier_score >= 80",
+        "allow": '# pr-autopsy: allow PA003 reason="Product spec v2 strictly requires > 5 nights"',
     },
     "PA004": {
         "name": "NoneFalsyConflation",
-        "short": "Explicit None/null/undefined check degraded into truthiness check, conflating 0 or empty values",
+        "languages": "Python, TS/JS",
+        "short": "Explicit None/null/undefined/?? check degraded into truthiness (not x / !x / ||), conflating 0 or empty values",
+        "bad": "if not meal_days: effective_days = days",
+        "good": "if meal_days is None: effective_days = days",
+        "allow": '# pr-autopsy: allow PA004 reason="Zero and None intentionally map to default"',
     },
     "PA005": {
         "name": "HardcodedTestShortcut",
+        "languages": "Python",
         "short": "Suspicious hardcoded magic-literal branch matching test fixtures",
+        "bad": "if region == 'CD-TEST-99': return 0.06",
+        "good": "return resolve_region_table(region)",
+        "allow": '# pr-autopsy: allow PA005 reason="Permanent special-case regulatory code"',
     },
     "PA006": {
         "name": "SilentFallbackDefault",
-        "short": "Explicit raise validation removed and replaced with a hollow default return",
+        "languages": "Python, TS/JS",
+        "short": "Explicit raise/throw validation guard removed or replaced with a hollow default return",
+        "bad": "if amount < 0: return 0.0  # removed raise ValueError",
+        "good": "if amount < 0: raise ValueError('negative amount')",
+        "allow": '# pr-autopsy: allow PA006 reason="API v2 returns 0.0 on negative input per RFC"',
     },
     "PA007": {
         "name": "PolicyInvariantDrift",
+        "languages": "Python (DriftRadar bridge)",
         "short": "PR code value or guard diverges from authoritative policy invariant baseline",
+        "bad": "AUTO_APPROVE_REFUND_LIMIT_CNY = 5000  # policy says <= 2000",
+        "good": "AUTO_APPROVE_REFUND_LIMIT_CNY = 2000",
+        "allow": '# pr-autopsy: allow PA007 reason="Policy amendment approved in ticket FIN-412"',
     },
     "PA008": {
         "name": "OverMockedTest",
+        "languages": "Python, TS/JS",
         "short": "Test newly mocks or stubs the modified production symbol under test",
+        "bad": "with patch('billing.calc_fee', return_value=15.0): ...",
+        "good": "assert billing.calc_fee(2.5) == 15.0",
+        "allow": '# pr-autopsy: allow PA008 reason="Isolating external payment gateway boundary"',
     },
     "PA009": {
         "name": "SuppressionOrSafetyBypass",
-        "short": "Newly added type/linter suppression directive or runtime safety bypass (verify=False, errors='ignore', as any)",
+        "languages": "Python, TS/JS, Go",
+        "short": "Newly added type/linter suppression directive or runtime safety bypass (verify=False, errors='ignore', as any, //nolint)",
+        "bad": "client.get(url, verify=False)  # type: ignore",
+        "good": "client.get(url, verify=True, timeout=5.0)",
+        "allow": '# pr-autopsy: allow PA009 reason="Self-signed dev cert behind internal proxy"',
     },
     "PA010": {
         "name": "AsyncOrTimeoutHygiene",
+        "languages": "Python",
         "short": "Swallowed asyncio.CancelledError or removed/inflated I/O timeout guard",
+        "bad": "except BaseException: return ''",
+        "good": "except asyncio.CancelledError: raise",
+        "allow": '# pr-autopsy: allow PA010 reason="Long-running batch export needs 120s timeout"',
     },
     "PA-DYN": {
         "name": "SandboxBehaviorDivergence",
+        "languages": "Python, TS/JS",
         "short": "Isolated differential sandbox confirmed before-vs-after behavioral divergence",
+        "bad": "compute_unit_cost(500.0, 0): raises ZeroDivisionError -> 0.0",
+        "good": "Preserve exception contract or document breaking change",
+        "allow": "Fix code or update baseline test & policy contract",
     },
 }
 
@@ -205,7 +249,7 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
                 "tool": {
                     "driver": {
                         "name": "PR-Autopsy",
-                        "version": "2.0.0",
+                        "version": "2.3.0",
                         "informationUri": "https://github.com/Ansel-Poiesis/pr-autopsy",
                         "rules": rules,
                     }
@@ -288,6 +332,44 @@ def render_pr_comment_markdown(report: AutopsyReport) -> str:
         lines.append("")
 
     return "\n".join(lines)
+
+
+def _escape_gha_prop(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C")
+
+
+def _escape_gha_msg(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def render_github_annotations(report: AutopsyReport) -> str:
+    """Render GitHub Actions workflow commands (`::error` / `::warning`) for inline PR diff annotations."""
+    fn_lines = {
+        (cf.module_path, cf.qualname): cf.after.start_line
+        for cf in report.changed_functions
+        if cf.after is not None
+    }
+    out_lines: list[str] = []
+    for sig in report.cheat_signals:
+        level = "error" if sig.severity == "high" else "warning"
+        file_p = _escape_gha_prop(sig.file_path.replace("\\", "/"))
+        title = _escape_gha_prop(f"PR-Autopsy {sig.rule_id} ({sig.symbol})")
+        msg = _escape_gha_msg(f"{sig.summary}. {sig.explanation}")
+        out_lines.append(f"::{level} file={file_p},line={max(1, sig.line)},title={title}::{msg}")
+
+    for delta in report.execution_deltas:
+        if not delta.diverged:
+            continue
+        level = "error" if delta.severity == "high" else "warning"
+        file_p = _escape_gha_prop(delta.module_path.replace("\\", "/"))
+        ln = max(1, fn_lines.get((delta.module_path, delta.target_symbol), 1))
+        title = _escape_gha_prop(f"PR-Autopsy PA-DYN ({delta.target_symbol})")
+        msg = _escape_gha_msg(
+            f"{delta.headline} on {delta.inputs_repr} "
+            f"(BEFORE={delta.before.display_short()} -> AFTER={delta.after.display_short()})"
+        )
+        out_lines.append(f"::{level} file={file_p},line={ln},title={title}::{msg}")
+    return "\n".join(out_lines)
 
 
 def write_pr_comment_markdown(report: AutopsyReport, out_path: Path) -> Path:

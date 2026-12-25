@@ -47,6 +47,7 @@ _SNAPSHOT_EXTENSIONS = frozenset(
         ".jsx",
         ".mjs",
         ".cjs",
+        ".go",
         ".json",
         ".yaml",
         ".yml",
@@ -73,6 +74,7 @@ def is_test_path(rel_path: str) -> bool:
     return (
         filename.startswith("test_")
         or filename.endswith("_test.py")
+        or filename.endswith("_test.go")
         or ".test." in filename
         or ".spec." in filename
     )

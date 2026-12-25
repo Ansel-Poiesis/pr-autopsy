@@ -2,6 +2,29 @@
 
 All notable changes to **PR-Autopsy** are documented in this file.
 
+## [2.3.0] - 2026-12-25
+
+### Added
+- **Go Tree-sitter Static AST Detector (`pr_autopsy/go_detector.py`, `[go]` extra)**:
+  - Native `tree-sitter-go` scanning for `.go` and `*_test.go` files covering `PA001` (swallowed `if err != nil { return nil / 0, nil }` and `_ = call()` error discards), `PA002` (deleted `Test*`, `t.Skip*`, dropped `t.Fatal`/`t.Error`/`assert.*`), `PA003` (comparison and `&&`/`||` flips), and `PA009` (`//nolint`, `InsecureSkipVerify: true`).
+  - Integrated into diff parsing, `engine.py`, HTML cards (`GO` badge), MCP server, `action.yml` (`[ts,go]`), and `[all]` extras (graceful no-op if `tree-sitter-go` is absent).
+- **Typed Value Hydration Protocol**:
+  - End-to-end sentinel serialization and sandbox hydration for `Decimal`, `datetime`, `date`, `UUID`, `Path`, `set`, `Enum`, `@dataclass`, and Pydantic `BaseModel` parameters (including nested dataclasses and `Decimal("1000")` AST boundary unwrapping).
+  - Produces executable hydrated call expressions (e.g., `Order(amount=Decimal('10.00'), tier=Tier.GOLD)`) across terminal tables, PR comments, HTML cards, and generated tests.
+- **Executable Regression Test Generator (`pr_autopsy/test_generator.py`, `--tests-out`)**:
+  - Generates standalone `unittest` + `pytest`-compatible Python regression suites locking verified baseline return values and exception contracts (`assertRaises` / `assertEqual`) using AST-verified type imports.
+  - Wired into `pr-autopsy inspect --tests-out`, `pr-autopsy demo --tests-out`, `action.yml` (`tests-file`), and an offline one-click **Download tests (.py)** button inside the HTML Behavior Diff Card.
+- **Interactive HTML Search & Rule Documentation CLI**:
+  - Added live symbol/file/rule/language search filtering (`#symbol-search`) alongside verdict/signal filter buttons in the standalone HTML Behavior Diff Card.
+  - Added `pr-autopsy rules`, `pr-autopsy explain <RULE_ID>`, and `--github-annotations` (`::error file=...,line=...,title=...::...`) native GitHub Actions diff annotations.
+- **Expanded 32-Scenario Benchmark Suite**:
+  - Expanded reproducible benchmark from 22 scenarios to **32 scenarios (18 TPR × 14 Clean-Refactor FPR)** covering Typed Hydration, nested `@dataclass`, chained/`and`→`or` flips, `@pytest.mark.parametrize` pruning, TS `.catch(() => null)` / `??`→`||` / `PA006`, Go `PA001`/`PA002`/`PA003`/`PA009`, clock-pinning mocks, and clean Go/TS error handling.
+
+### Changed
+- **Parallel Isolated Differential Sandbox**: Executes `(before, after)` subprocess pairs and multi-function targets concurrently via `ThreadPoolExecutor`, reducing average benchmark scenario latency by ~1.9× (`291.8 ms` -> `~154 ms`).
+- **Minimum Witness Set Deduplication**: Collapses redundant duplicate sandbox probes per card to the shortest representative witness per distinct failure signature while preserving raw deltas in `report.execution_deltas`, paired with cross-file high-severity test-gaming (`PA002`/`PA008`) + production divergence `BLOCK` escalation.
+- **CI Matrix & Node 24 Readiness**: Upgraded GitHub Actions workflows and `action.yml` to `actions/checkout@v7`, `actions/setup-python@v7`, and `actions/setup-node@v7` across Python `3.11`, `3.12`, and `3.13` on Linux and Windows.
+
 ## [2.0.0] - 2026-12-25
 
 ### Added

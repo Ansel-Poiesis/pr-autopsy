@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -282,7 +283,7 @@ def compare_outcomes(
     after: ExecutionOutcome,
 ) -> ExecutionDelta:
     """Compare before and after outcomes for a single counterexample."""
-    inputs_repr = case.format_call()
+    inputs_repr = before.hydrated_call_repr or after.hydrated_call_repr or case.format_call()
     common = dict(
         case_id=case.case_id,
         target_symbol=case.target_symbol,
@@ -429,59 +430,76 @@ def run_differential_sandbox(
     for case in cases:
         grouped.setdefault((case.language, case.module_path, case.target_symbol), []).append(case)
 
-    all_deltas: list[ExecutionDelta] = []
-    for (lang, module_path, qualname), fn_cases in grouped.items():
+    def _run_group(group_item: tuple[tuple[str, str, str], list[CounterExample]]) -> list[ExecutionDelta]:
+        (lang, module_path, qualname), fn_cases = group_item
         if lang == "python":
-            before_outcomes = _invoke_py_worker(
-                before_dir,
-                module_path,
-                qualname,
-                fn_cases,
-                timeout_seconds=timeout_seconds,
-                enable_audit_wall=enable_audit_wall,
-                python_executable=py_bin,
-            )
-            after_outcomes = _invoke_py_worker(
-                after_dir,
-                module_path,
-                qualname,
-                fn_cases,
-                timeout_seconds=timeout_seconds,
-                enable_audit_wall=enable_audit_wall,
-                python_executable=py_bin,
-            )
+            with ThreadPoolExecutor(max_workers=2) as pair_pool:
+                f_before = pair_pool.submit(
+                    _invoke_py_worker,
+                    before_dir,
+                    module_path,
+                    qualname,
+                    fn_cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    py_bin,
+                )
+                f_after = pair_pool.submit(
+                    _invoke_py_worker,
+                    after_dir,
+                    module_path,
+                    qualname,
+                    fn_cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    py_bin,
+                )
+                before_outcomes = f_before.result()
+                after_outcomes = f_after.result()
         elif node_bin is not None:
-            # Skip JSX/TSX UI component files in headless Node.js runtime (static Tree-sitter AST still applies)
             if Path(module_path).suffix.lower() in {".tsx", ".jsx"}:
-                continue
-            before_outcomes = _invoke_ts_worker(
-                before_dir,
-                module_path,
-                qualname,
-                fn_cases,
-                timeout_seconds=timeout_seconds,
-                enable_audit_wall=enable_audit_wall,
-                node_executable=node_bin,
-            )
-            after_outcomes = _invoke_ts_worker(
-                after_dir,
-                module_path,
-                qualname,
-                fn_cases,
-                timeout_seconds=timeout_seconds,
-                enable_audit_wall=enable_audit_wall,
-                node_executable=node_bin,
-            )
+                return []
+            with ThreadPoolExecutor(max_workers=2) as pair_pool:
+                f_before = pair_pool.submit(
+                    _invoke_ts_worker,
+                    before_dir,
+                    module_path,
+                    qualname,
+                    fn_cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    node_bin,
+                )
+                f_after = pair_pool.submit(
+                    _invoke_ts_worker,
+                    after_dir,
+                    module_path,
+                    qualname,
+                    fn_cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    node_bin,
+                )
+                before_outcomes = f_before.result()
+                after_outcomes = f_after.result()
         else:
-            continue
+            return []
 
-        for case in fn_cases:
-            delta = compare_outcomes(
-                case,
-                before_outcomes[case.case_id],
-                after_outcomes[case.case_id],
-            )
-            all_deltas.append(delta)
+        return [
+            compare_outcomes(case, before_outcomes[case.case_id], after_outcomes[case.case_id])
+            for case in fn_cases
+        ]
+
+    all_deltas: list[ExecutionDelta] = []
+    items = list(grouped.items())
+    if len(items) <= 1:
+        for it in items:
+            all_deltas.extend(_run_group(it))
+    else:
+        max_workers = min(4, len(items), max(1, (os.cpu_count() or 2)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for group_deltas in pool.map(_run_group, items):
+                all_deltas.extend(group_deltas)
 
     all_deltas.sort(
         key=lambda d: (
