@@ -1,0 +1,7 @@
+- id: pr-autopsy
+  name: PR-Autopsy Counterfactual Gate
+  description: Catch AI-introduced silent regressions, swallowed exceptions, boundary flips, and weakened tests before merge.
+  entry: pr-autopsy inspect --repo . --base HEAD~1 --head HEAD --fail-on-block
+  language: python
+  pass_filenames: false
+  stages: [pre-push]

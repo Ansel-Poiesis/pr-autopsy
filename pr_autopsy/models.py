@@ -1,0 +1,230 @@
+"""Domain data contracts for PR-Autopsy v2.0."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+Severity = Literal["high", "medium", "low"]
+Verdict = Literal["BLOCK", "WARN", "PASS"]
+ChangeType = Literal["modified", "added", "deleted"]
+Language = Literal["python", "typescript", "javascript"]
+GeneratorKind = Literal[
+    "ast_boundary",
+    "type_edge",
+    "cheat_targeted",
+    "test_seed",
+    "runtime_seed",
+    "policy_invariant",
+    "llm",
+]
+OutcomeStatus = Literal["ok", "exception", "timeout", "sandbox_blocked", "worker_error"]
+DeltaKind = Literal[
+    "return_mismatch",
+    "exception_swallowed",
+    "exception_introduced",
+    "exception_type_changed",
+    "return_type_changed",
+    "arg_mutation_diff",
+    "timeout",
+    "sandbox_blocked",
+    "worker_error",
+    "identical",
+]
+
+
+class ParameterSpec(BaseModel):
+    """Structured signature metadata for one callable parameter."""
+
+    name: str
+    annotation: str | None = None
+    has_default: bool = False
+    default_value: Any = None
+    default_repr: str | None = None
+    kind: Literal["positional", "kwonly", "vararg", "varkw"] = "positional"
+
+
+class FunctionSnapshot(BaseModel):
+    """AST-derived snapshot of a function or method in one revision."""
+
+    qualname: str
+    name: str
+    file_path: str
+    start_line: int
+    end_line: int
+    source: str
+    signature_text: str
+    language: Language = "python"
+    is_test: bool = False
+    is_async: bool = False
+    is_method: bool = False
+    is_staticmethod: bool = False
+    is_classmethod: bool = False
+    is_nested: bool = False
+    is_dataclass_method: bool = False
+    decorators: list[str] = Field(default_factory=list)
+    parameters: list[ParameterSpec] = Field(default_factory=list)
+    class_init_params: list[ParameterSpec] = Field(default_factory=list)
+    return_annotation: str | None = None
+
+
+class ChangedFunction(BaseModel):
+    """Paired before/after representation of a changed function, method, or test."""
+
+    module_path: str
+    qualname: str
+    name: str
+    change_type: ChangeType
+    language: Language = "python"
+    is_test: bool = False
+    before: FunctionSnapshot | None = None
+    after: FunctionSnapshot | None = None
+    renamed_from: str | None = None
+    unified_diff: str = ""
+    changed_lines: list[int] = Field(default_factory=list)
+
+
+class CheatSignal(BaseModel):
+    """One deterministic static AST silent-lie or reward-hacking finding."""
+
+    rule_id: str
+    category: str
+    severity: Severity
+    weight: int
+    file_path: str
+    symbol: str
+    line: int
+    summary: str
+    language: Language = "python"
+    evidence_before: str = ""
+    evidence_after: str = ""
+    explanation: str = ""
+    target_vars: list[str] = Field(default_factory=list)
+    trigger_kwargs: dict[str, Any] = Field(default_factory=dict)
+
+
+class SuppressedSignal(BaseModel):
+    """Audit record for a CheatSignal suppressed by a justified inline comment or config."""
+
+    rule_id: str
+    file_path: str
+    symbol: str
+    line: int
+    reason: str
+    source: Literal["inline_comment", "config_disabled", "config_ignore_path"] = "inline_comment"
+
+
+class CounterExample(BaseModel):
+    """A concrete input synthesized to interrogate before-vs-after behavior."""
+
+    case_id: str
+    target_symbol: str
+    module_path: str
+    language: Language = "python"
+    args: list[Any] = Field(default_factory=list)
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    init_kwargs: dict[str, Any] = Field(default_factory=dict)
+    rationale: str
+    generator: GeneratorKind = "ast_boundary"
+
+    def format_call(self) -> str:
+        parts = [repr(a) for a in self.args]
+        parts.extend(f"{k}={v!r}" for k, v in self.kwargs.items())
+        if self.init_kwargs and "." in self.target_symbol:
+            cls_name, method_name = self.target_symbol.split(".", 1)
+            init_parts = [f"{k}={v!r}" for k, v in self.init_kwargs.items()]
+            return f"{cls_name}({', '.join(init_parts)}).{method_name}({', '.join(parts)})"
+        return f"{self.target_symbol}({', '.join(parts)})"
+
+
+class ExecutionOutcome(BaseModel):
+    """Result of executing one counterexample in an isolated subprocess."""
+
+    status: OutcomeStatus
+    return_repr: str | None = None
+    return_type: str | None = None
+    return_json: Any = None
+    exception_type: str | None = None
+    exception_message: str | None = None
+    post_args_repr: dict[str, str] = Field(default_factory=dict)
+    duration_ms: float = 0.0
+
+    def display_short(self) -> str:
+        if self.status == "ok":
+            if self.return_type:
+                return f"{self.return_repr} ({self.return_type})"
+            return str(self.return_repr)
+        if self.status == "exception":
+            msg = f": {self.exception_message}" if self.exception_message else ""
+            return f"raises {self.exception_type}{msg}"
+        if self.status == "timeout":
+            return f"TIMEOUT ({self.duration_ms:.0f} ms)"
+        if self.status == "sandbox_blocked":
+            return f"BLOCKED ({self.exception_message or 'side-effect'})"
+        return f"WORKER_ERROR ({self.exception_message or 'execution error'})"
+
+
+class ExecutionDelta(BaseModel):
+    """Differential comparison of before-vs-after execution on one counterexample."""
+
+    case_id: str
+    target_symbol: str
+    module_path: str
+    language: Language = "python"
+    inputs_repr: str
+    args: list[Any] = Field(default_factory=list)
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    init_kwargs: dict[str, Any] = Field(default_factory=dict)
+    rationale: str
+    generator: GeneratorKind
+    before: ExecutionOutcome
+    after: ExecutionOutcome
+    diverged: bool
+    delta_kind: DeltaKind
+    severity: Severity
+    headline: str
+
+
+class BehaviorDiffCard(BaseModel):
+    """30-second condensed behavioral autopsy card for a single symbol."""
+
+    symbol: str
+    module_path: str
+    language: Language = "python"
+    is_test: bool = False
+    change_type: ChangeType = "modified"
+    risk_score: int = 0
+    silent_lie_signals: list[CheatSignal] = Field(default_factory=list)
+    divergent_deltas: list[ExecutionDelta] = Field(default_factory=list)
+    total_cases_run: int = 0
+    verdict: Verdict = "PASS"
+    one_line_verdict: str = ""
+    diff_excerpt: str = ""
+
+
+class AutopsyReport(BaseModel):
+    """Complete PR-Autopsy report across all changed source files and symbols."""
+
+    schema_version: str = "pr-autopsy.v2"
+    target_name: str
+    generated_at: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    before_ref: str
+    after_ref: str
+    total_files_scanned: int = 0
+    languages_scanned: list[str] = Field(default_factory=list)
+    changed_functions_count: int = 0
+    silent_lie_score: int = 0
+    verdict: Verdict = "PASS"
+    executive_summary: str = ""
+    cheat_signals: list[CheatSignal] = Field(default_factory=list)
+    suppressed_signals: list[SuppressedSignal] = Field(default_factory=list)
+    execution_deltas: list[ExecutionDelta] = Field(default_factory=list)
+    cards: list[BehaviorDiffCard] = Field(default_factory=list)
+    changed_functions: list[ChangedFunction] = Field(default_factory=list)
+    runtime_seeds_harvested: int = 0
+    llm_candidates_tested: int = 0
+    llm_candidates_verified: int = 0

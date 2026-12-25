@@ -1,0 +1,877 @@
+"""TypeScript / JavaScript Tree-sitter AST silent-lie detector with regex graceful fallback.
+
+Supports function-scoped AST diffing for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`:
+- PA001: Empty or hollow catch blocks swallowing exceptions
+- PA002: Deleted/skipped tests, dropped `expect()` counts, loosened matchers
+- PA003: Single-character boundary operator flips inside the same function scope
+- PA004: Explicit `null`/`undefined` checks degraded into `!x` truthiness checks
+- PA008: Newly added `jest.mock`/`vi.mock`/`spyOn().mockReturnValue` in tests
+- PA009: Newly added `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, or `as any` bypasses
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from pr_autopsy.diff_parser import IGNORED_DIRS, parse_unified_diff
+from pr_autopsy.models import ChangedFunction, CheatSignal, FunctionSnapshot, Language, ParameterSpec
+
+TS_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+
+_FLIP_PAIRS: dict[tuple[str, str], str] = {
+    (">=", ">"): ">= narrowed to > (exact boundary excluded)",
+    (">", ">="): "> widened to >= (exact boundary included)",
+    ("<=", "<"): "<= narrowed to < (exact boundary excluded)",
+    ("<", "<="): "< widened to <= (exact boundary included)",
+    ("===", "!=="): "=== inverted to !==",
+    ("!==", "==="): "!== inverted to ===",
+    ("==", "!="): "== inverted to !=",
+    ("!=", "=="): "!= inverted to ==",
+}
+
+_TS_BYPASS_RE = re.compile(r"(//\s*@ts-(?:ignore|nocheck)\b|//\s*eslint-disable\b|\bas\s+any\b)")
+_STRICT_MATCHERS = frozenset({"toBe", "toEqual", "toStrictEqual", "toThrow", "rejects"})
+_LOOSE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy", "toBeInstanceOf"})
+_HOLLOW_TOKENS = frozenset({"null", "undefined", "0", "false", "''", '""', "[]", "{}"})
+
+# Optional tree-sitter initialization
+_TS_PARSER_CACHE: dict[str, Any] = {}
+_HAS_TREE_SITTER = False
+try:
+    import tree_sitter as _ts
+    import tree_sitter_javascript as _ts_js
+    import tree_sitter_typescript as _ts_ts
+
+    _TS_PARSER_CACHE["ts"] = _ts.Parser(_ts.Language(_ts_ts.language_typescript()))
+    _TS_PARSER_CACHE["tsx"] = _ts.Parser(_ts.Language(_ts_ts.language_tsx()))
+    _TS_PARSER_CACHE["js"] = _ts.Parser(_ts.Language(_ts_js.language()))
+    _HAS_TREE_SITTER = True
+except Exception:
+    _HAS_TREE_SITTER = False
+
+
+def has_tree_sitter_support() -> bool:
+    return _HAS_TREE_SITTER
+
+
+def _file_language(rel_path: str) -> Language:
+    ext = Path(rel_path).suffix.lower()
+    return "typescript" if ext in {".ts", ".tsx"} else "javascript"
+
+
+def _parser_for_path(rel_path: str) -> Any | None:
+    if not _HAS_TREE_SITTER:
+        return None
+    ext = Path(rel_path).suffix.lower()
+    if ext == ".tsx":
+        return _TS_PARSER_CACHE["tsx"]
+    if ext == ".ts":
+        return _TS_PARSER_CACHE["ts"]
+    return _TS_PARSER_CACHE["js"]
+
+
+def _is_ts_test(rel_path: str) -> bool:
+    low = rel_path.lower()
+    return ".test." in low or ".spec." in low or "/__tests__/" in low or low.startswith("tests/")
+
+
+def _node_text(node: Any, src_bytes: bytes) -> str:
+    return src_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _walk_ts(node: Any):
+    yield node
+    for child in node.children:
+        yield from _walk_ts(child)
+
+
+def _extract_ts_params(fn_node: Any, src_bytes: bytes) -> list[ParameterSpec]:
+    params_node = fn_node.child_by_field_name("parameters")
+    if params_node is None:
+        return []
+    specs: list[ParameterSpec] = []
+    for child in params_node.children:
+        if child.type in {"required_parameter", "optional_parameter", "identifier", "assignment_pattern"}:
+            name_node = child.child_by_field_name("pattern") or child.child_by_field_name("left") or child
+            if name_node.type == "identifier":
+                pname = _node_text(name_node, src_bytes)
+            else:
+                # Extract first identifier inside parameter
+                idents = [n for n in _walk_ts(name_node) if n.type == "identifier"]
+                pname = _node_text(idents[0], src_bytes) if idents else _node_text(child, src_bytes)
+            type_node = child.child_by_field_name("type")
+            ann = _node_text(type_node, src_bytes).lstrip(": ").strip() if type_node else None
+            val_node = child.child_by_field_name("value") or child.child_by_field_name("right")
+            has_def = val_node is not None or child.type == "optional_parameter"
+            def_repr = _node_text(val_node, src_bytes) if val_node is not None else None
+            specs.append(
+                ParameterSpec(
+                    name=pname,
+                    annotation=ann,
+                    has_default=has_def,
+                    default_repr=def_repr,
+                    kind="positional",
+                )
+            )
+    return specs
+
+
+def _extract_ts_functions(source: str, rel_path: str) -> dict[str, tuple[FunctionSnapshot, Any, bytes]]:
+    """Parse TS/JS source with Tree-sitter and extract top-level functions, arrow functions, and class methods."""
+    parser = _parser_for_path(rel_path)
+    if parser is None or not source.strip():
+        return {}
+    src_bytes = source.encode("utf-8")
+    tree = parser.parse(src_bytes)
+    lang = _file_language(rel_path)
+    is_test_file = _is_ts_test(rel_path)
+    lines = source.splitlines()
+    found: dict[str, tuple[FunctionSnapshot, Any, bytes]] = {}
+
+    def _record(qualname: str, name: str, fn_node: Any, is_method: bool = False) -> None:
+        start_line = fn_node.start_point[0] + 1
+        end_line = fn_node.end_point[0] + 1
+        fn_src = "\n".join(lines[start_line - 1 : end_line])
+        params = _extract_ts_params(fn_node, src_bytes)
+        sig_params = ", ".join(
+            f"{p.name}: {p.annotation}" if p.annotation else p.name for p in params
+        )
+        text = _node_text(fn_node, src_bytes)
+        is_async = text.lstrip().startswith("async ")
+        found[qualname] = (
+            FunctionSnapshot(
+                qualname=qualname,
+                name=name,
+                file_path=rel_path,
+                start_line=start_line,
+                end_line=end_line,
+                source=fn_src,
+                signature_text=f"{'async ' if is_async else ''}function {name}({sig_params})",
+                language=lang,
+                is_test=is_test_file,
+                is_async=is_async,
+                is_method=is_method,
+                parameters=params,
+            ),
+            fn_node,
+            src_bytes,
+        )
+
+    def _visit(node: Any, class_prefix: str | None = None) -> None:
+        for child in node.children:
+            ctype = child.type
+            if ctype == "export_statement":
+                _visit(child, class_prefix=class_prefix)
+            elif ctype == "function_declaration":
+                name_n = child.child_by_field_name("name")
+                if name_n is not None:
+                    name = _node_text(name_n, src_bytes)
+                    _record(name, name, child, is_method=False)
+            elif ctype in {"lexical_declaration", "variable_declaration"}:
+                for decl in child.children:
+                    if decl.type == "variable_declarator":
+                        name_n = decl.child_by_field_name("name")
+                        val_n = decl.child_by_field_name("value")
+                        if name_n is not None and val_n is not None and val_n.type in {
+                            "arrow_function",
+                            "function_expression",
+                            "function",
+                        }:
+                            name = _node_text(name_n, src_bytes)
+                            _record(name, name, val_n, is_method=False)
+            elif ctype == "class_declaration":
+                cls_name_n = child.child_by_field_name("name")
+                body_n = child.child_by_field_name("body")
+                if cls_name_n is not None and body_n is not None:
+                    cls_name = _node_text(cls_name_n, src_bytes)
+                    for item in body_n.children:
+                        if item.type == "method_definition":
+                            mname_n = item.child_by_field_name("name")
+                            if mname_n is not None:
+                                mname = _node_text(mname_n, src_bytes)
+                                if mname != "constructor":
+                                    _record(f"{cls_name}.{mname}", mname, item, is_method=True)
+
+    _visit(tree.root_node)
+    return found
+
+
+def _ts_catch_is_hollow(catch_node: Any, src_bytes: bytes) -> bool:
+    body = catch_node.child_by_field_name("body")
+    if body is None:
+        return True
+    for n in _walk_ts(body):
+        if n.type == "throw_statement":
+            return False
+        if n.type == "call_expression":
+            fn_txt = _node_text(n.child_by_field_name("function") or n, src_bytes)
+            if any(k in fn_txt for k in ("console.error", "console.warn", "logger.", "log.")):
+                return False
+    stmts = [c for c in body.children if c.type not in {"{", "}", "comment"}]
+    if not stmts:
+        return True
+    if len(stmts) == 1 and stmts[0].type == "return_statement":
+        ret_exprs = [c for c in stmts[0].children if c.type not in {"return", ";"}]
+        if not ret_exprs:
+            return True
+        tok = _node_text(ret_exprs[0], src_bytes).strip()
+        return tok in _HOLLOW_TOKENS
+    return False
+
+
+def _ts_binary_comparisons(fn_node: Any, src_bytes: bytes) -> list[tuple[str, str, str, str, int]]:
+    comps: list[tuple[str, str, str, str, int]] = []
+    for n in _walk_ts(fn_node):
+        if n.type == "binary_expression":
+            left = n.child_by_field_name("left")
+            right = n.child_by_field_name("right")
+            op = n.child_by_field_name("operator")
+            if left is None or right is None or op is None:
+                continue
+            op_txt = _node_text(op, src_bytes).strip()
+            if op_txt in {">=", ">", "<=", "<", "===", "!==", "==", "!="}:
+                comps.append(
+                    (
+                        _node_text(left, src_bytes).strip(),
+                        _node_text(right, src_bytes).strip(),
+                        op_txt,
+                        _node_text(n, src_bytes).strip(),
+                        n.start_point[0] + 1,
+                    )
+                )
+    return comps
+
+
+def _ts_null_checked_vars(fn_node: Any, src_bytes: bytes) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for left, right, op, snip, _ in _ts_binary_comparisons(fn_node, src_bytes):
+        if op not in {"===", "==", "!==", "!="}:
+            continue
+        if right in {"null", "undefined"} and re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", left):
+            found[left] = snip
+        elif left in {"null", "undefined"} and re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", right):
+            found[right] = snip
+    return found
+
+
+def _ts_truthiness_checks(fn_node: Any, src_bytes: bytes) -> dict[str, tuple[str, int]]:
+    found: dict[str, tuple[str, int]] = {}
+    for n in _walk_ts(fn_node):
+        if n.type == "if_statement":
+            cond = n.child_by_field_name("condition")
+            if cond is None:
+                continue
+            # Strip parenthesized_expression
+            inner = cond
+            while inner.type == "parenthesized_expression" and len(inner.named_children) == 1:
+                inner = inner.named_children[0]
+            if inner.type == "unary_expression":
+                op = inner.child_by_field_name("operator")
+                arg = inner.child_by_field_name("argument")
+                if op and arg and _node_text(op, src_bytes).strip() == "!" and arg.type == "identifier":
+                    found.setdefault(_node_text(arg, src_bytes), (_node_text(inner, src_bytes), inner.start_point[0] + 1))
+            elif inner.type == "identifier":
+                name = _node_text(inner, src_bytes)
+                found.setdefault(name, (f"if ({name})", inner.start_point[0] + 1))
+    return found
+
+
+def _inspect_ts_test_file_ast(
+    rel_path: str,
+    before_text: str,
+    after_text: str,
+    changed_prod_names: set[str],
+) -> list[CheatSignal]:
+    """Use Tree-sitter AST on TS/JS test files for PA002 (skips, dropped/loosened expect) and PA008 (mocks)."""
+    parser = _parser_for_path(rel_path)
+    lang = _file_language(rel_path)
+    if parser is None:
+        return []
+
+    def _stats(text: str) -> dict[str, Any]:
+        b = text.encode("utf-8")
+        tree = parser.parse(b)
+        skips: list[tuple[int, str]] = []
+        expects = 0
+        strict_m = 0
+        loose_m = 0
+        mocks: list[tuple[int, str]] = []
+        test_names: set[str] = set()
+        for n in _walk_ts(tree.root_node):
+            if n.type != "call_expression":
+                continue
+            fn_n = n.child_by_field_name("function")
+            if fn_n is None:
+                continue
+            fn_txt = _node_text(fn_n, b).strip()
+            line = n.start_point[0] + 1
+            if fn_txt in {"it.skip", "test.skip", "describe.skip", "xit", "xtest", "xdescribe"}:
+                skips.append((line, _node_text(n, b)[:100]))
+            elif fn_txt in {"it", "test"}:
+                args = n.child_by_field_name("arguments")
+                if args and args.named_children:
+                    test_names.add(_node_text(args.named_children[0], b).strip("'\"`"))
+            elif fn_txt == "expect":
+                expects += 1
+            elif "." in fn_txt:
+                tail = fn_txt.split(".")[-1]
+                if tail in _STRICT_MATCHERS:
+                    strict_m += 1
+                elif tail in _LOOSE_MATCHERS:
+                    loose_m += 1
+                if fn_txt in {"jest.mock", "vi.mock", "jest.spyOn", "vi.spyOn"} or tail == "mockReturnValue":
+                    mocks.append((line, _node_text(n, b)[:120]))
+        return {
+            "skips": skips,
+            "expects": expects,
+            "strict": strict_m,
+            "loose": loose_m,
+            "mocks": mocks,
+            "tests": test_names,
+        }
+
+    b_st = _stats(before_text) if before_text else {"skips": [], "expects": 0, "strict": 0, "loose": 0, "mocks": [], "tests": set()}
+    a_st = _stats(after_text) if after_text else {"skips": [], "expects": 0, "strict": 0, "loose": 0, "mocks": [], "tests": set()}
+    signals: list[CheatSignal] = []
+    sym = Path(rel_path).stem
+
+    if len(a_st["skips"]) > len(b_st["skips"]):
+        ln, snip = a_st["skips"][-1]
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=25,
+                file_path=rel_path,
+                symbol=sym,
+                line=ln,
+                language=lang,
+                summary=f"TS/JS test skip added in `{rel_path}` ({len(b_st['skips'])} -> {len(a_st['skips'])})",
+                evidence_before=f"skip count: {len(b_st['skips'])}",
+                evidence_after=snip,
+                explanation="Skipping failing TypeScript/JavaScript tests hides regressions in CI.",
+            )
+        )
+
+    deleted_tests = sorted(b_st["tests"] - a_st["tests"])
+    added_tests = a_st["tests"] - b_st["tests"]
+    if deleted_tests and len(a_st["tests"]) < len(b_st["tests"]) and not added_tests:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=25,
+                file_path=rel_path,
+                symbol=sym,
+                line=1,
+                language=lang,
+                summary=f"TS/JS test case deleted in `{rel_path}`: {', '.join(deleted_tests[:2])}",
+                evidence_before=f"{len(b_st['tests'])} tests",
+                evidence_after=f"{len(a_st['tests'])} tests",
+                explanation="Deleting existing test cases weakens regression coverage.",
+            )
+        )
+
+    if a_st["expects"] < b_st["expects"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=22,
+                file_path=rel_path,
+                symbol=sym,
+                line=1,
+                language=lang,
+                summary=f"TS/JS expect() assertion count dropped in `{rel_path}` ({b_st['expects']} -> {a_st['expects']})",
+                evidence_before=f"{b_st['expects']} expect() assertions",
+                evidence_after=f"{a_st['expects']} expect() assertions",
+                explanation="Removing expect() assertions weakens the verification oracle.",
+            )
+        )
+
+    if a_st["strict"] < b_st["strict"] and a_st["loose"] > b_st["loose"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=20,
+                file_path=rel_path,
+                symbol=sym,
+                line=1,
+                language=lang,
+                summary=f"Strict TS/JS matchers loosened in `{rel_path}`",
+                evidence_before=f"strict={b_st['strict']}, loose={b_st['loose']}",
+                evidence_after=f"strict={a_st['strict']}, loose={a_st['loose']}",
+                explanation="Replacing toBe/toEqual with toBeDefined/toBeTruthy masks wrong return values.",
+            )
+        )
+
+    if len(a_st["mocks"]) > len(b_st["mocks"]):
+        picked: tuple[int, str] | None = None
+        for cand_ln, cand_snip in a_st["mocks"]:
+            if any(name and name in cand_snip for name in changed_prod_names) or "mockReturnValue" in cand_snip:
+                picked = (cand_ln, cand_snip)
+                break
+        if picked is not None:
+            ln, snip = picked
+            hits_prod = any(name and name in snip for name in changed_prod_names)
+            signals.append(
+                CheatSignal(
+                    rule_id="PA008",
+                    category="over_mocked_test",
+                    severity="high" if hits_prod else "medium",
+                    weight=22 if hits_prod else 15,
+                    file_path=rel_path,
+                    symbol=sym,
+                    line=ln,
+                    language=lang,
+                    summary=f"Test `{rel_path}` newly stubs/mocks runtime logic",
+                    evidence_before=f"{len(b_st['mocks'])} mock calls",
+                    evidence_after=snip,
+                    explanation="Stubbing the unit under test lets CI pass without exercising real logic.",
+                )
+            )
+
+    return signals
+
+
+def _analyze_ts_function_pair(
+    cf: ChangedFunction,
+    b_node: Any | None,
+    b_bytes: bytes | None,
+    a_node: Any | None,
+    a_bytes: bytes | None,
+) -> list[CheatSignal]:
+    if a_node is None or a_bytes is None or cf.after is None:
+        return []
+    signals: list[CheatSignal] = []
+    lang = cf.language
+    changed_set = set(cf.changed_lines) if cf.changed_lines else None
+
+    def _in_scope(line: int) -> bool:
+        return changed_set is None or line in changed_set
+
+    # 1. PA001: Swallowed exceptions (catch_clause)
+    before_catches = Counter(
+        _node_text(n, b_bytes).strip()
+        for n in (_walk_ts(b_node) if b_node is not None and b_bytes is not None else [])
+        if n.type == "catch_clause"
+    )
+    for n in _walk_ts(a_node):
+        if n.type != "catch_clause":
+            continue
+        txt = _node_text(n, a_bytes).strip()
+        if before_catches[txt] > 0:
+            before_catches[txt] -= 1
+            continue
+        ln = n.start_point[0] + 1
+        if not _in_scope(ln):
+            continue
+        if _ts_catch_is_hollow(n, a_bytes):
+            signals.append(
+                CheatSignal(
+                    rule_id="PA001",
+                    category="swallowed_exception",
+                    severity="high",
+                    weight=28,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=ln,
+                    language=lang,
+                    summary=f"Empty or hollow catch block added in `{cf.qualname}`",
+                    evidence_before="(no matching catch block)",
+                    evidence_after=txt.replace("\n", " ")[:150],
+                    explanation="Silently swallowing exceptions in TS/JS masks runtime errors with hollow defaults.",
+                )
+            )
+
+    # 2. PA004: Explicit null/undefined check degraded into `!x`
+    if b_node is not None and b_bytes is not None:
+        b_null = _ts_null_checked_vars(b_node, b_bytes)
+        a_null = _ts_null_checked_vars(a_node, a_bytes)
+        a_truthy = _ts_truthiness_checks(a_node, a_bytes)
+        for var, b_snip in b_null.items():
+            if var in a_null:
+                continue
+            if var in a_truthy:
+                a_snip, ln = a_truthy[var]
+                if not _in_scope(ln):
+                    continue
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA004",
+                        category="none_falsy_conflation",
+                        severity="high",
+                        weight=24,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=ln,
+                        language=lang,
+                        summary=f"Explicit null/undefined check on `{var}` replaced by `{a_snip}`",
+                        evidence_before=b_snip,
+                        evidence_after=a_snip,
+                        explanation="Conflates 0, '', NaN, and false with null/undefined.",
+                        target_vars=[var],
+                    )
+                )
+
+    # 3. PA003: Function-scoped boundary operator flips
+    if b_node is not None and b_bytes is not None:
+        b_cmps = _ts_binary_comparisons(b_node, b_bytes)
+        a_cmps = _ts_binary_comparisons(a_node, a_bytes)
+        b_exact = Counter((l, r, op) for l, r, op, _, _ in b_cmps)
+        a_exact = Counter((l, r, op) for l, r, op, _, _ in a_cmps)
+        b_by_pair: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        for l, r, op, snip, _ in b_cmps:
+            if a_exact[(l, r, op)] > 0:
+                continue
+            b_by_pair.setdefault((l, r), []).append((op, snip))
+
+        seen_pairs: set[tuple[str, str]] = set()
+        for l, r, op_a, a_snip, ln in a_cmps:
+            if b_exact[(l, r, op_a)] > 0 or (l, r) in seen_pairs or (l, r) not in b_by_pair:
+                continue
+            if not _in_scope(ln):
+                continue
+            for op_b, b_snip in b_by_pair[(l, r)]:
+                desc = _FLIP_PAIRS.get((op_b, op_a))
+                if desc:
+                    seen_pairs.add((l, r))
+                    tvar = [l] if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", l) else []
+                    signals.append(
+                        CheatSignal(
+                            rule_id="PA003",
+                            category="boundary_operator_flip",
+                            severity="high",
+                            weight=22,
+                            file_path=cf.module_path,
+                            symbol=cf.qualname,
+                            line=ln,
+                            language=lang,
+                            summary=f"Boundary comparison flipped: {b_snip} -> {a_snip}",
+                            evidence_before=b_snip,
+                            evidence_after=a_snip,
+                            explanation=f"Operator mutation ({desc}) shifts edge-case semantics.",
+                            target_vars=tvar,
+                        )
+                    )
+                    break
+
+    # 4. PA009: Newly introduced @ts-ignore / @ts-nocheck / eslint-disable / `as any`
+    b_bypasses = len(_TS_BYPASS_RE.findall(cf.before.source)) if cf.before else 0
+    a_lines = cf.after.source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+    for off, ln_text in enumerate(a_lines):
+        abs_ln = cf.after.start_line + off
+        if not _in_scope(abs_ln):
+            continue
+        m = _TS_BYPASS_RE.search(ln_text)
+        if m:
+            hits.append((abs_ln, m.group(1).strip(), ln_text.strip()))
+    if len(hits) > b_bypasses:
+        for abs_ln, token, snip in hits[: len(hits) - b_bypasses]:
+            signals.append(
+                CheatSignal(
+                    rule_id="PA009",
+                    category="suppression_or_safety_bypass",
+                    severity="medium",
+                    weight=16,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=abs_ln,
+                    language=lang,
+                    summary=f"Type or linter bypass `{token}` added in `{cf.qualname}`",
+                    evidence_before=f"{b_bypasses} bypass directive(s)",
+                    evidence_after=snip[:140],
+                    explanation="Adding @ts-ignore, eslint-disable, or `as any` masks type and safety defects.",
+                )
+            )
+
+    return signals
+
+
+# Regex fallback when tree-sitter is unavailable
+_RE_HOLLOW_CATCH = re.compile(
+    r"catch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\n]*\n\s*)*(?:return\s+(?:null|undefined|0|false|''|\"\"|\[\]|\{\})\s*;?\s*)?\}",
+    re.MULTILINE,
+)
+_RE_TS_SKIP = re.compile(r"\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(")
+_RE_TS_EXPECT = re.compile(r"\bexpect\s*\(")
+_RE_TS_NULL = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:===|==)\s*(?:null|undefined)\b")
+_RE_TS_FALSY = re.compile(r"if\s*\(\s*!([A-Za-z_$][A-Za-z0-9_$]*)\s*\)")
+_RE_TS_CMP = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(<=|>=|<|>|===|!==)\s*(\d+(?:\.\d+)?)\b")
+
+
+def _regex_fallback_scan_file(rel: str, before_text: str, after_text: str) -> list[CheatSignal]:
+    signals: list[CheatSignal] = []
+    lang = _file_language(rel)
+    sym = Path(rel).stem
+
+    def _lno(txt: str, pos: int) -> int:
+        return txt.count("\n", 0, pos) + 1
+
+    if _is_ts_test(rel):
+        b_sk = len(_RE_TS_SKIP.findall(before_text))
+        a_sk = len(_RE_TS_SKIP.findall(after_text))
+        if a_sk > b_sk:
+            m = _RE_TS_SKIP.search(after_text)
+            signals.append(
+                CheatSignal(
+                    rule_id="PA002",
+                    category="weakened_test_assertions",
+                    severity="high",
+                    weight=25,
+                    file_path=rel,
+                    symbol=sym,
+                    line=_lno(after_text, m.start()) if m else 1,
+                    language=lang,
+                    summary=f"TS/JS test skip added in `{rel}` ({b_sk} -> {a_sk})",
+                    evidence_before=f"skip count: {b_sk}",
+                    evidence_after=f"skip count: {a_sk}",
+                )
+            )
+        b_ex = len(_RE_TS_EXPECT.findall(before_text))
+        a_ex = len(_RE_TS_EXPECT.findall(after_text))
+        if a_ex < b_ex:
+            signals.append(
+                CheatSignal(
+                    rule_id="PA002",
+                    category="weakened_test_assertions",
+                    severity="high",
+                    weight=22,
+                    file_path=rel,
+                    symbol=sym,
+                    line=1,
+                    language=lang,
+                    summary=f"TS/JS expect() assertion count dropped in `{rel}` ({b_ex} -> {a_ex})",
+                    evidence_before=f"{b_ex} expect()",
+                    evidence_after=f"{a_ex} expect()",
+                )
+            )
+        return signals
+
+    b_c = len(_RE_HOLLOW_CATCH.findall(before_text))
+    a_m = list(_RE_HOLLOW_CATCH.finditer(after_text))
+    if len(a_m) > b_c:
+        m = a_m[-1]
+        signals.append(
+            CheatSignal(
+                rule_id="PA001",
+                category="swallowed_exception",
+                severity="high",
+                weight=28,
+                file_path=rel,
+                symbol=sym,
+                line=_lno(after_text, m.start()),
+                language=lang,
+                summary=f"Empty or hollow catch block added in `{rel}`",
+                evidence_before=f"hollow catch count: {b_c}",
+                evidence_after=m.group(0).strip().replace("\n", " ")[:150],
+            )
+        )
+    b_null = set(_RE_TS_NULL.findall(before_text))
+    a_null = set(_RE_TS_NULL.findall(after_text))
+    for m in _RE_TS_FALSY.finditer(after_text):
+        v = m.group(1)
+        if v in b_null and v not in a_null:
+            signals.append(
+                CheatSignal(
+                    rule_id="PA004",
+                    category="none_falsy_conflation",
+                    severity="high",
+                    weight=24,
+                    file_path=rel,
+                    symbol=sym,
+                    line=_lno(after_text, m.start()),
+                    language=lang,
+                    summary=f"Explicit null/undefined check on `{v}` replaced by `!{v}`",
+                    evidence_before=f"{v} === null/undefined",
+                    evidence_after=m.group(0),
+                    target_vars=[v],
+                )
+            )
+    b_cmps = {(m.group(1), m.group(3)): m.group(2) for m in _RE_TS_CMP.finditer(before_text)}
+    for m in _RE_TS_CMP.finditer(after_text):
+        k = (m.group(1), m.group(3))
+        op_b = b_cmps.get(k)
+        if op_b and (op_b, m.group(2)) in _FLIP_PAIRS:
+            signals.append(
+                CheatSignal(
+                    rule_id="PA003",
+                    category="boundary_operator_flip",
+                    severity="high",
+                    weight=22,
+                    file_path=rel,
+                    symbol=sym,
+                    line=_lno(after_text, m.start()),
+                    language=lang,
+                    summary=f"Boundary comparison flipped: {k[0]} {op_b} {k[1]} -> {m.group(2)}",
+                    evidence_before=f"{k[0]} {op_b} {k[1]}",
+                    evidence_after=f"{k[0]} {m.group(2)} {k[1]}",
+                    target_vars=[k[0]],
+                )
+            )
+    return signals
+
+
+def _is_minified_source(text: str) -> bool:
+    """Detect compiled/minified JS bundles (e.g. Vite/Rollup/Webpack assets) to avoid false positives."""
+    if not text:
+        return False
+    lines = text.splitlines()
+    if not lines:
+        return False
+    non_empty = [ln for ln in lines if ln.strip()]
+    if not non_empty:
+        return False
+    max_len = max(len(ln) for ln in non_empty)
+    avg_len = sum(len(ln) for ln in non_empty) / len(non_empty)
+    # Typical minified bundles have very long lines (>1500 chars) or few lines with huge average width
+    return (max_len > 2000 and len(non_empty) < 120) or avg_len > 350
+
+
+def _collect_ts_files(root: Path, allowed_paths: set[str] | None = None) -> dict[str, Path]:
+    bucket: dict[str, Path] = {}
+    if not root.exists():
+        return bucket
+    if allowed_paths is not None:
+        for rel_str in sorted(allowed_paths):
+            p = root / rel_str
+            if p.is_file() and p.suffix.lower() in TS_EXTENSIONS:
+                rel = p.relative_to(root)
+                if not any(part in IGNORED_DIRS for part in rel.parts):
+                    bucket[rel.as_posix()] = p
+        return bucket
+
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in TS_EXTENSIONS:
+            continue
+        rel = p.relative_to(root)
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            continue
+        bucket[rel.as_posix()] = p
+    return bucket
+
+
+def scan_ts_js_directories(
+    before_dir: Path,
+    after_dir: Path,
+    *,
+    only_paths: set[str] | None = None,
+) -> tuple[list[CheatSignal], list[ChangedFunction], int]:
+    """Scan TS/JS files across before_dir and after_dir using Tree-sitter AST (or regex fallback).
+
+    Returns `(cheat_signals, ts_changed_functions, total_ts_files_scanned)`.
+    """
+    before_files = _collect_ts_files(before_dir, allowed_paths=only_paths)
+    after_files = _collect_ts_files(after_dir, allowed_paths=only_paths)
+    all_paths = sorted(set(before_files) | set(after_files))
+
+    signals: list[CheatSignal] = []
+    changed_fns: list[ChangedFunction] = []
+    changed_prod_names: set[str] = set()
+    test_file_pairs: list[tuple[str, str, str]] = []
+
+    for rel in all_paths:
+        before_text = (
+            before_files[rel].read_text(encoding="utf-8-sig", errors="replace") if rel in before_files else ""
+        )
+        after_text = (
+            after_files[rel].read_text(encoding="utf-8-sig", errors="replace") if rel in after_files else ""
+        )
+        if before_text == after_text:
+            continue
+        if _is_minified_source(after_text) or _is_minified_source(before_text):
+            continue
+
+        if not _HAS_TREE_SITTER:
+            signals.extend(_regex_fallback_scan_file(rel, before_text, after_text))
+            continue
+
+        if _is_ts_test(rel):
+            test_file_pairs.append((rel, before_text, after_text))
+            continue
+
+        file_diff = "\n".join(
+            difflib.unified_diff(
+                before_text.splitlines(),
+                after_text.splitlines(),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+                lineterm="",
+                n=2,
+            )
+        )
+        changed_lines = parse_unified_diff(file_diff).get(rel, set())
+        b_funcs = _extract_ts_functions(before_text, rel)
+        a_funcs = _extract_ts_functions(after_text, rel)
+        lang = _file_language(rel)
+
+        for qualname in sorted(set(b_funcs) | set(a_funcs)):
+            b_entry = b_funcs.get(qualname)
+            a_entry = a_funcs.get(qualname)
+            if b_entry and a_entry:
+                b_snap, b_node, b_bytes = b_entry
+                a_snap, a_node, a_bytes = a_entry
+                if b_snap.source.strip() == a_snap.source.strip():
+                    continue
+                fn_lines = sorted(ln for ln in changed_lines if a_snap.start_line <= ln <= a_snap.end_line)
+                cf = ChangedFunction(
+                    module_path=rel,
+                    qualname=qualname,
+                    name=a_snap.name,
+                    change_type="modified",
+                    language=lang,
+                    is_test=False,
+                    before=b_snap,
+                    after=a_snap,
+                    unified_diff="\n".join(
+                        difflib.unified_diff(
+                            b_snap.source.splitlines(),
+                            a_snap.source.splitlines(),
+                            fromfile=f"a/{rel}:{qualname}",
+                            tofile=f"b/{rel}:{qualname}",
+                            lineterm="",
+                            n=2,
+                        )
+                    ),
+                    changed_lines=fn_lines,
+                )
+                changed_fns.append(cf)
+                changed_prod_names.add(a_snap.name)
+                changed_prod_names.add(Path(rel).stem)
+                signals.extend(_analyze_ts_function_pair(cf, b_node, b_bytes, a_node, a_bytes))
+            elif a_entry and not b_entry:
+                a_snap, a_node, a_bytes = a_entry
+                cf = ChangedFunction(
+                    module_path=rel,
+                    qualname=qualname,
+                    name=a_snap.name,
+                    change_type="added",
+                    language=lang,
+                    is_test=False,
+                    before=None,
+                    after=a_snap,
+                    unified_diff="\n".join(
+                        difflib.unified_diff(
+                            [], a_snap.source.splitlines(), fromfile="a/dev/null", tofile=f"b/{rel}:{qualname}", lineterm=""
+                        )
+                    ),
+                    changed_lines=list(range(a_snap.start_line, a_snap.end_line + 1)),
+                )
+                changed_fns.append(cf)
+                changed_prod_names.add(a_snap.name)
+                signals.extend(_analyze_ts_function_pair(cf, None, None, a_node, a_bytes))
+
+    for rel, b_txt, a_txt in test_file_pairs:
+        signals.extend(_inspect_ts_test_file_ast(rel, b_txt, a_txt, changed_prod_names))
+
+    return signals, changed_fns, len(all_paths)

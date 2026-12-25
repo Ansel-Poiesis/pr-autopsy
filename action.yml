@@ -1,0 +1,105 @@
+name: "PR-Autopsy Counterfactual Gate"
+description: "Catch AI-introduced silent regressions, swallowed exceptions, boundary flips, and gamed tests via AST diffing and isolated differential sandboxes."
+author: "Mingchuan Feng (Ansel)"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  base-ref:
+    description: "Base Git ref to diff against (defaults to PR base SHA or HEAD~1)."
+    required: false
+    default: ""
+  head-ref:
+    description: "Head Git ref to inspect."
+    required: false
+    default: "HEAD"
+  python-version:
+    description: "Python version used to run PR-Autopsy."
+    required: false
+    default: "3.11"
+  install-tree-sitter:
+    description: "Install optional Tree-sitter TypeScript/JavaScript AST extras."
+    required: false
+    default: "true"
+  harvest-tests:
+    description: "Runtime test seed harvesting mode: off | auto | unittest | pytest."
+    required: false
+    default: "off"
+  invariants-path:
+    description: "Optional DriftRadar invariants.v1.json manifest path for PA007 checks."
+    required: false
+    default: ""
+  fail-on-block:
+    description: "Fail the CI step (exit code 2) if PR-Autopsy returns BLOCK."
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Path to write OASIS SARIF 2.1.0 report."
+    required: false
+    default: "pr-autopsy.sarif"
+  comment-file:
+    description: "Path to write GitHub PR Markdown comment."
+    required: false
+    default: "pr-autopsy-comment.md"
+  html-file:
+    description: "Path to write standalone HTML Behavior Diff Card."
+    required: false
+    default: "pr-autopsy-card.html"
+
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 report."
+    value: ${{ inputs.sarif-file }}
+  comment-file:
+    description: "Path to generated PR Markdown comment."
+    value: ${{ inputs.comment-file }}
+  html-file:
+    description: "Path to generated single-file HTML Behavior Diff Card."
+    value: ${{ inputs.html-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install PR-Autopsy
+      shell: bash
+      run: |
+        if [ "${{ inputs.install-tree-sitter }}" = "true" ]; then
+          python -m pip install --upgrade "${{ github.action_path }}[ts]"
+        else
+          python -m pip install --upgrade "${{ github.action_path }}"
+        fi
+
+    - name: Run PR-Autopsy Interrogation
+      shell: bash
+      run: |
+        BASE_REF="${{ inputs.base-ref }}"
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE_REF="HEAD~1"
+          fi
+        fi
+        ARGS=(
+          inspect
+          --repo "."
+          --base "$BASE_REF"
+          --head "${{ inputs.head-ref }}"
+          --harvest-tests "${{ inputs.harvest-tests }}"
+          --sarif "${{ inputs.sarif-file }}"
+          --pr-comment "${{ inputs.comment-file }}"
+          --html "${{ inputs.html-file }}"
+        )
+        if [ -n "${{ inputs.invariants-path }}" ]; then
+          ARGS+=(--invariants "${{ inputs.invariants-path }}")
+        fi
+        if [ "${{ inputs.fail-on-block }}" = "true" ]; then
+          ARGS+=(--fail-on-block)
+        fi
+        pr-autopsy "${ARGS[@]}"

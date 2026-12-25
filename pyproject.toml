@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pr-autopsy"
+version = "2.0.0"
+description = "Counterfactual PR interrogator that catches AI-introduced silent regressions and test-gaming reward hacks via multi-language AST diffing and isolated differential execution."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Mingchuan Feng (Ansel)" }
+]
+keywords = [
+    "code-review",
+    "ai-coding",
+    "reward-hacking",
+    "differential-testing",
+    "static-analysis",
+    "sarif",
+    "mcp",
+    "sandbox",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = [
+    "pydantic>=2.0",
+    "rich>=13.0",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+ts = [
+    "tree-sitter>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-javascript>=0.23",
+]
+llm = [
+    "openai>=1.0",
+]
+all = [
+    "tree-sitter>=0.23",
+    "tree-sitter-typescript>=0.23",
+    "tree-sitter-javascript>=0.23",
+    "openai>=1.0",
+]
+dev = [
+    "build>=1.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Ansel-Poiesis/pr-autopsy"
+Repository = "https://github.com/Ansel-Poiesis/pr-autopsy"
+Issues = "https://github.com/Ansel-Poiesis/pr-autopsy/issues"
+
+[project.scripts]
+pr-autopsy = "pr_autopsy.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pr_autopsy*"]
+
+[tool.setuptools.package-data]
+pr_autopsy = ["_ts_sandbox_worker.mjs"]

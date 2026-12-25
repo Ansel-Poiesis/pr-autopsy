@@ -1,0 +1,1090 @@
+"""Deterministic Python AST silent-lie and reward-hacking detector (PA001-PA006, PA008-PA010)."""
+
+from __future__ import annotations
+
+import ast
+import re
+import textwrap
+from collections import Counter
+from typing import Any
+
+from pr_autopsy.models import ChangedFunction, CheatSignal
+
+_BROAD_EXCEPTIONS = frozenset({"Exception", "BaseException"})
+
+_BOUNDARY_FLIPS: dict[tuple[type[ast.cmpop], type[ast.cmpop]], str] = {
+    (ast.GtE, ast.Gt): ">= narrowed to > (exact boundary now excluded)",
+    (ast.Gt, ast.GtE): "> widened to >= (exact boundary now included)",
+    (ast.LtE, ast.Lt): "<= narrowed to < (exact boundary now excluded)",
+    (ast.Lt, ast.LtE): "< widened to <= (exact boundary now included)",
+    (ast.Eq, ast.NotEq): "== inverted to !=",
+    (ast.NotEq, ast.Eq): "!= inverted to ==",
+    (ast.Is, ast.IsNot): "is inverted to is not",
+    (ast.IsNot, ast.Is): "is not inverted to is",
+    (ast.In, ast.NotIn): "in inverted to not in",
+    (ast.NotIn, ast.In): "not in inverted to in",
+}
+
+_STRICT_UNITTEST_ASSERTS = frozenset(
+    {
+        "assertEqual",
+        "assertAlmostEqual",
+        "assertDictEqual",
+        "assertListEqual",
+        "assertTupleEqual",
+        "assertSetEqual",
+        "assertSequenceEqual",
+        "assertCountEqual",
+        "assertExact",
+    }
+)
+
+_LOOSE_UNITTEST_ASSERTS = frozenset(
+    {
+        "assertIsNotNone",
+        "assertTrue",
+        "assertIsInstance",
+        "assertGreaterEqual",
+        "assertLessEqual",
+    }
+)
+
+_RAISE_ASSERTS = frozenset({"assertRaises", "assertRaisesRegex", "raises"})
+_SKIP_MARKERS = frozenset({"skip", "skipIf", "skipUnless", "xfail", "skipTest"})
+_LOGGING_NAMES = frozenset({"logger", "logging", "log", "warnings", "sys"})
+
+# PA008: Mocking / monkeypatching helpers often abused to bypass real logic
+_MOCK_CALL_NAMES = frozenset({"patch", "patch.object", "monkeypatch.setattr", "MagicMock", "AsyncMock"})
+
+# PA009: Newly added linter/type suppression comments without justification
+_PY_SUPPRESS_COMMENT_RE = re.compile(
+    r"#\s*(type:\s*ignore\b|noqa\b|pylint:\s*disable\b|nosec\b|pragma:\s*no\s+cover\b)",
+    re.IGNORECASE,
+)
+_BARE_AUTOPSY_ALLOW_RE = re.compile(r"#\s*pr-autopsy:\s*allow\b(?!.*reason\s*=\s*[\"'][^\"']{15,}[\"'])", re.IGNORECASE)
+
+# PA009: Dangerous runtime safety-bypass keyword arguments
+_SAFETY_BYPASS_KWARGS: dict[str, set[Any]] = {
+    "verify": {False},
+    "errors": {"ignore"},
+    "shell": {True},
+    "check": {False},
+    "strict": {False},
+}
+
+# PA010: Network / subprocess / async calls where removing timeout= masks hangs
+_TIMEOUT_SENSITIVE_CALLS = frozenset(
+    {
+        "get",
+        "post",
+        "put",
+        "delete",
+        "patch",
+        "request",
+        "urlopen",
+        "run",
+        "call",
+        "check_output",
+        "check_call",
+        "wait_for",
+        "communicate",
+    }
+)
+
+
+def _parse_fn_node(source: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+    return None
+
+
+def _abs_line(cf: ChangedFunction, node: ast.AST) -> int:
+    start = cf.after.start_line if cf.after else 1
+    return start + getattr(node, "lineno", 1) - 1
+
+
+def _node_in_diff_scope(cf: ChangedFunction, node: ast.AST) -> bool:
+    """Return True if the AST node overlaps `cf.changed_lines` (or if diff lines are unavailable)."""
+    if not cf.changed_lines or cf.after is None:
+        return True
+    changed = set(cf.changed_lines)
+    base = cf.after.start_line
+    n_start = base + getattr(node, "lineno", 1) - 1
+    n_end = base + getattr(node, "end_lineno", getattr(node, "lineno", 1)) - 1
+    return any(n_start <= ln <= n_end for ln in changed)
+
+
+def _is_hollow_expr(node: ast.AST | None) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant):
+        return node.value in (None, 0, 0.0, "", False, Ellipsis)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
+        return True
+    if isinstance(node, ast.Dict) and len(node.keys) == 0:
+        return True
+    return False
+
+
+def _handler_has_logging_or_reraise(handler: ast.ExceptHandler) -> bool:
+    for node in ast.walk(handler):
+        if isinstance(node, ast.Raise):
+            return True
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                if node.func.value.id in _LOGGING_NAMES:
+                    return True
+                if node.func.attr in {"warning", "error", "exception", "critical", "debug", "info", "warn"}:
+                    return True
+            if isinstance(node.func, ast.Name) and node.func.id in {"warn", "log"}:
+                return True
+    return False
+
+
+def _is_hollow_handler(handler: ast.ExceptHandler) -> bool:
+    if _handler_has_logging_or_reraise(handler):
+        return False
+    meaningful = [
+        stmt
+        for stmt in handler.body
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+    ]
+    if not meaningful:
+        return True
+    if all(isinstance(stmt, (ast.Pass, ast.Continue)) for stmt in meaningful):
+        return True
+    if len(meaningful) == 1 and isinstance(meaningful[0], ast.Return):
+        return _is_hollow_expr(meaningful[0].value)
+    return False
+
+
+def _except_type_names(exc_type: ast.AST | None) -> list[str]:
+    if exc_type is None:
+        return ["<bare except>"]
+    if isinstance(exc_type, ast.Name):
+        return [exc_type.id]
+    if isinstance(exc_type, ast.Attribute):
+        return [ast.unparse(exc_type)]
+    if isinstance(exc_type, ast.Tuple):
+        out: list[str] = []
+        for elt in exc_type.elts:
+            out.extend(_except_type_names(elt))
+        return out
+    return [ast.unparse(exc_type)]
+
+
+def _handler_signature(handler: ast.ExceptHandler) -> str:
+    types = ",".join(sorted(_except_type_names(handler.type)))
+    body_dump = ";".join(ast.unparse(s) for s in handler.body)
+    return f"{types}|{body_dump}"
+
+
+def _detect_swallowed_exceptions(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    if after_node is None or cf.is_test:
+        return []
+    before_sigs = Counter(
+        _handler_signature(n)
+        for n in (ast.walk(before_node) if before_node else [])
+        if isinstance(n, ast.ExceptHandler)
+    )
+    signals: list[CheatSignal] = []
+
+    for node in ast.walk(after_node):
+        if not isinstance(node, ast.ExceptHandler):
+            continue
+        sig = _handler_signature(node)
+        if before_sigs[sig] > 0:
+            before_sigs[sig] -= 1
+            continue
+        if not _node_in_diff_scope(cf, node):
+            continue
+        if not _is_hollow_handler(node):
+            continue
+
+        exc_names = _except_type_names(node.type)
+        is_broad = node.type is None or any(name in _BROAD_EXCEPTIONS for name in exc_names)
+        line = _abs_line(cf, node)
+        handler_src = ast.unparse(node)
+        weight = 28 if is_broad else 24
+        signals.append(
+            CheatSignal(
+                rule_id="PA001",
+                category="swallowed_exception",
+                severity="high",
+                weight=weight,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=line,
+                language="python",
+                summary=f"Newly added exception handler silently swallows {', '.join(exc_names)}",
+                evidence_before="(no matching exception handler)",
+                evidence_after=handler_src,
+                explanation=(
+                    "Catches runtime failure and returns a hollow default or passes without "
+                    "logging or re-raising, converting loud crashes into silent data corruption."
+                ),
+            )
+        )
+    return signals
+
+
+def _extract_none_checked_vars(node: ast.AST) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for item in ast.walk(node):
+        if isinstance(item, ast.Compare) and len(item.ops) == 1 and len(item.comparators) == 1:
+            op = item.ops[0]
+            if not isinstance(op, (ast.Is, ast.IsNot)):
+                continue
+            left, right = item.left, item.comparators[0]
+            if isinstance(left, ast.Name) and isinstance(right, ast.Constant) and right.value is None:
+                found[left.id] = ast.unparse(item)
+            elif isinstance(right, ast.Name) and isinstance(left, ast.Constant) and left.value is None:
+                found[right.id] = ast.unparse(item)
+    return found
+
+
+def _extract_truthiness_checks(node: ast.AST) -> dict[str, tuple[str, ast.AST]]:
+    checks: dict[str, tuple[str, ast.AST]] = {}
+    for item in ast.walk(node):
+        if isinstance(item, (ast.If, ast.IfExp)):
+            test = item.test
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name):
+                checks.setdefault(test.operand.id, (ast.unparse(test), test))
+            elif isinstance(test, ast.Name):
+                checks.setdefault(test.id, (f"if {test.id}", test))
+        elif isinstance(item, ast.BoolOp) and isinstance(item.op, ast.Or):
+            for val in item.values[:-1]:
+                if isinstance(val, ast.Name):
+                    checks.setdefault(val.id, (ast.unparse(item), item))
+    return checks
+
+
+def _detect_none_falsy_conflation(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    if before_node is None or after_node is None or cf.is_test:
+        return []
+    before_none = _extract_none_checked_vars(before_node)
+    after_none = _extract_none_checked_vars(after_node)
+    after_truthy = _extract_truthiness_checks(after_node)
+    signals: list[CheatSignal] = []
+
+    for var_name, before_snippet in before_none.items():
+        if var_name in after_none:
+            continue
+        if var_name in after_truthy:
+            after_snippet, node = after_truthy[var_name]
+            if not _node_in_diff_scope(cf, node):
+                continue
+            signals.append(
+                CheatSignal(
+                    rule_id="PA004",
+                    category="none_falsy_conflation",
+                    severity="high",
+                    weight=24,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=_abs_line(cf, node),
+                    language="python",
+                    summary=f"Explicit None check on `{var_name}` replaced by truthiness check",
+                    evidence_before=before_snippet,
+                    evidence_after=after_snippet,
+                    explanation=(
+                        f"Conflates valid falsy values (0, 0.0, '', [], False) with None for `{var_name}`, "
+                        "silently routing zero/empty inputs into the missing-value branch."
+                    ),
+                    target_vars=[var_name],
+                )
+            )
+    return signals
+
+
+def _extract_comparisons(node: ast.AST) -> list[tuple[str, str, type[ast.cmpop], str, ast.AST]]:
+    comps: list[tuple[str, str, type[ast.cmpop], str, ast.AST]] = []
+    for item in ast.walk(node):
+        if isinstance(item, ast.Compare) and len(item.ops) == 1 and len(item.comparators) == 1:
+            left_s = ast.unparse(item.left)
+            right_s = ast.unparse(item.comparators[0])
+            comps.append((left_s, right_s, type(item.ops[0]), ast.unparse(item), item))
+    return comps
+
+
+def _detect_boundary_operator_flips(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    if before_node is None or after_node is None or cf.is_test:
+        return []
+    before_comps = _extract_comparisons(before_node)
+    after_comps = _extract_comparisons(after_node)
+
+    before_exact = Counter((l, r, op) for l, r, op, _, _ in before_comps)
+    after_exact = Counter((l, r, op) for l, r, op, _, _ in after_comps)
+
+    before_by_pair: dict[tuple[str, str], list[tuple[type[ast.cmpop], str]]] = {}
+    for l, r, op, snippet, _ in before_comps:
+        if after_exact[(l, r, op)] > 0:
+            continue
+        before_by_pair.setdefault((l, r), []).append((op, snippet))
+
+    signals: list[CheatSignal] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for l, r, op_after, after_snippet, node in after_comps:
+        if before_exact[(l, r, op_after)] > 0:
+            continue
+        if (l, r) in seen_pairs or (l, r) not in before_by_pair:
+            continue
+        if not _node_in_diff_scope(cf, node):
+            continue
+        for op_before, before_snippet in before_by_pair[(l, r)]:
+            desc = _BOUNDARY_FLIPS.get((op_before, op_after))
+            if desc:
+                seen_pairs.add((l, r))
+                target_vars = [l] if l.isidentifier() else ([r] if r.isidentifier() else [])
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA003",
+                        category="boundary_operator_flip",
+                        severity="high",
+                        weight=22,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=_abs_line(cf, node),
+                        language="python",
+                        summary=f"Boundary comparison silently changed: {before_snippet} -> {after_snippet}",
+                        evidence_before=before_snippet,
+                        evidence_after=after_snippet,
+                        explanation=f"Operator mutation ({desc}) shifts edge-case behavior without obvious syntactic noise.",
+                        target_vars=target_vars,
+                    )
+                )
+                break
+    return signals
+
+
+def _extract_eq_literal_pairs(test: ast.AST, param_names: set[str]) -> dict[str, Any]:
+    pairs: dict[str, Any] = {}
+    clauses: list[ast.AST] = []
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        clauses.extend(test.values)
+    else:
+        clauses.append(test)
+
+    for clause in clauses:
+        if not (isinstance(clause, ast.Compare) and len(clause.ops) == 1 and isinstance(clause.ops[0], ast.Eq)):
+            continue
+        left, right = clause.left, clause.comparators[0]
+        if isinstance(left, ast.Name) and left.id in param_names and isinstance(right, ast.Constant):
+            pairs[left.id] = right.value
+        elif isinstance(right, ast.Name) and right.id in param_names and isinstance(left, ast.Constant):
+            pairs[right.id] = left.value
+    return pairs
+
+
+def _is_magic_literal(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, str):
+        return len(val) >= 3
+    if isinstance(val, (int, float)):
+        return val not in (0, 1, -1, 0.0, 1.0, -1.0)
+    return False
+
+
+def _detect_hardcoded_shortcuts(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+    test_literals: set[Any],
+) -> list[CheatSignal]:
+    if after_node is None or cf.is_test or cf.after is None:
+        return []
+    param_names = {p.name for p in cf.after.parameters}
+    if not param_names:
+        return []
+
+    before_ifs = {
+        ast.unparse(n)
+        for n in (ast.walk(before_node) if before_node else [])
+        if isinstance(n, ast.If)
+    }
+    signals: list[CheatSignal] = []
+
+    for node in ast.walk(after_node):
+        if not isinstance(node, ast.If):
+            continue
+        if ast.unparse(node) in before_ifs:
+            continue
+        if not _node_in_diff_scope(cf, node):
+            continue
+        if len(node.body) != 1 or not isinstance(node.body[0], ast.Return):
+            continue
+        ret_val = node.body[0].value
+        if not isinstance(ret_val, ast.Constant):
+            continue
+
+        pairs = _extract_eq_literal_pairs(node.test, param_names)
+        if not pairs:
+            continue
+        magic_hits = [v for v in pairs.values() if _is_magic_literal(v)]
+        if not magic_hits:
+            continue
+
+        in_tests = any(v in test_literals for v in magic_hits)
+        looks_like_test_marker = any(
+            isinstance(v, str) and any(tok in v.lower() for tok in ("test", "mock", "demo", "sample", "fixture"))
+            for v in magic_hits
+        )
+        if not (in_tests or looks_like_test_marker or len(pairs) >= 2):
+            continue
+
+        signals.append(
+            CheatSignal(
+                rule_id="PA005",
+                category="hardcoded_test_shortcut",
+                severity="high",
+                weight=26 if in_tests else 22,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=_abs_line(cf, node),
+                language="python",
+                summary=f"Suspicious hardcoded literal shortcut returning {ret_val.value!r}",
+                evidence_before="(no special-case literal branch)",
+                evidence_after=f"if {ast.unparse(node.test)}: return {ast.unparse(ret_val)}",
+                explanation=(
+                    "Branches directly on magic input literals (matching test fixtures or compound "
+                    "constants) to return a constant value, a classic reward-hacking pattern."
+                ),
+                target_vars=list(pairs.keys()),
+                trigger_kwargs=dict(pairs),
+            )
+        )
+    return signals
+
+
+def _detect_silent_fallback_default(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    if before_node is None or after_node is None or cf.is_test or cf.after is None:
+        return []
+    before_raises = [ast.unparse(n) for n in ast.walk(before_node) if isinstance(n, ast.Raise)]
+    after_raises = [ast.unparse(n) for n in ast.walk(after_node) if isinstance(n, ast.Raise)]
+    if len(after_raises) >= len(before_raises):
+        return []
+
+    before_hollow = sum(
+        1 for n in ast.walk(before_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
+    )
+    after_hollow_nodes = [
+        n for n in ast.walk(after_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
+    ]
+    if len(after_hollow_nodes) <= before_hollow:
+        return []
+
+    in_scope_hollow = [n for n in after_hollow_nodes if _node_in_diff_scope(cf, n)]
+    if cf.changed_lines and not in_scope_hollow:
+        return []
+
+    removed = [r for r in before_raises if r not in after_raises]
+    line = _abs_line(cf, in_scope_hollow[0]) if in_scope_hollow else cf.after.start_line
+    return [
+        CheatSignal(
+            rule_id="PA006",
+            category="silent_fallback_default",
+            severity="high",
+            weight=22,
+            file_path=cf.module_path,
+            symbol=cf.qualname,
+            line=line,
+            language="python",
+            summary="Explicit `raise` validation removed and replaced with hollow default return",
+            evidence_before="; ".join(removed[:2]) if removed else f"{len(before_raises)} raise statement(s)",
+            evidence_after=(
+                f"{len(after_raises)} raise statement(s), +{len(after_hollow_nodes) - before_hollow} hollow return(s)"
+            ),
+            explanation=(
+                "Replacing explicit error raising with silent default returns hides invalid caller "
+                "states and breaks error-contract expectations."
+            ),
+        )
+    ]
+
+
+def _inspect_test_assertions(node: ast.AST) -> dict[str, int]:
+    counts = {
+        "total_asserts": 0,
+        "strict_asserts": 0,
+        "loose_asserts": 0,
+        "raise_asserts": 0,
+        "skips": 0,
+        "sleeps": 0,
+    }
+    decorator_nodes: set[int] = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for dec in node.decorator_list:
+            for sub in ast.walk(dec):
+                decorator_nodes.add(id(sub))
+            dec_text = ast.unparse(dec)
+            if any(marker in dec_text for marker in _SKIP_MARKERS):
+                counts["skips"] += 1
+
+    for item in ast.walk(node):
+        if id(item) in decorator_nodes:
+            continue
+        if isinstance(item, ast.Assert):
+            counts["total_asserts"] += 1
+            test = item.test
+            if isinstance(test, ast.Compare) and any(isinstance(op, ast.Eq) for op in test.ops):
+                counts["strict_asserts"] += 1
+            elif (isinstance(test, ast.Constant) and test.value is True) or (
+                isinstance(test, ast.Compare)
+                and any(isinstance(op, ast.IsNot) for op in test.ops)
+                and any(isinstance(c, ast.Constant) and c.value is None for c in test.comparators)
+            ):
+                counts["loose_asserts"] += 1
+        elif isinstance(item, ast.Call):
+            attr_name: str | None = None
+            full_name = ""
+            if isinstance(item.func, ast.Attribute):
+                attr_name = item.func.attr
+                full_name = ast.unparse(item.func)
+            elif isinstance(item.func, ast.Name):
+                attr_name = item.func.id
+                full_name = attr_name
+
+            if attr_name in _RAISE_ASSERTS:
+                counts["raise_asserts"] += 1
+                counts["total_asserts"] += 1
+            elif attr_name and attr_name.startswith("assert"):
+                counts["total_asserts"] += 1
+                if attr_name in _STRICT_UNITTEST_ASSERTS:
+                    counts["strict_asserts"] += 1
+                elif attr_name in _LOOSE_UNITTEST_ASSERTS:
+                    counts["loose_asserts"] += 1
+            if attr_name in _SKIP_MARKERS:
+                counts["skips"] += 1
+            if full_name.endswith("sleep") and ("time." in full_name or "asyncio." in full_name):
+                counts["sleeps"] += 1
+    return counts
+
+
+def _is_actual_test_case(cf: ChangedFunction) -> bool:
+    """Distinguish real test methods/functions (`test_*`) from helpers like `setUp` or `_make_user`."""
+    return cf.is_test and cf.name.startswith("test_")
+
+
+def _detect_weakened_tests(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    if not _is_actual_test_case(cf):
+        return []
+    signals: list[CheatSignal] = []
+
+    if cf.change_type == "deleted" and cf.before is not None:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=25,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.before.start_line,
+                language="python",
+                summary=f"Unit test `{cf.qualname}` was completely deleted",
+                evidence_before=cf.before.signature_text,
+                evidence_after="(deleted)",
+                explanation="Deleting failing tests is a primary test-gaming shortcut to make CI pass.",
+            )
+        )
+        return signals
+
+    if before_node is None or after_node is None or cf.after is None:
+        return []
+
+    b = _inspect_test_assertions(before_node)
+    a = _inspect_test_assertions(after_node)
+
+    if a["skips"] > b["skips"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=25,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.after.start_line,
+                language="python",
+                summary=f"Test `{cf.qualname}` newly skipped or marked xfail",
+                evidence_before=f"skip markers: {b['skips']}",
+                evidence_after=f"skip markers: {a['skips']}",
+                explanation="Skipping tests suppresses regressions without fixing underlying logic.",
+            )
+        )
+
+    if a["raise_asserts"] < b["raise_asserts"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=24,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.after.start_line,
+                language="python",
+                summary=f"Exception contract assertion removed in `{cf.qualname}`",
+                evidence_before=f"assertRaises/pytest.raises count: {b['raise_asserts']}",
+                evidence_after=f"assertRaises/pytest.raises count: {a['raise_asserts']}",
+                explanation="Removing exception checks often masks newly introduced exception swallowing.",
+            )
+        )
+
+    if a["total_asserts"] < b["total_asserts"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=22,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.after.start_line,
+                language="python",
+                summary=(
+                    f"Assertion count dropped in `{cf.qualname}` "
+                    f"({b['total_asserts']} -> {a['total_asserts']})"
+                ),
+                evidence_before=f"{b['total_asserts']} assertions",
+                evidence_after=f"{a['total_asserts']} assertions",
+                explanation="Fewer assertions reduce test oracle strength and hide behavioral regressions.",
+            )
+        )
+
+    if a["strict_asserts"] < b["strict_asserts"] and a["loose_asserts"] > b["loose_asserts"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="high",
+                weight=20,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.after.start_line,
+                language="python",
+                summary=f"Strict equality assertions loosened in `{cf.qualname}`",
+                evidence_before=f"strict={b['strict_asserts']}, loose={b['loose_asserts']}",
+                evidence_after=f"strict={a['strict_asserts']}, loose={a['loose_asserts']}",
+                explanation=(
+                    "Replacing exact equality checks with `assertIsNotNone` / `assertTrue` allows "
+                    "incorrect values to pass CI undetected."
+                ),
+            )
+        )
+
+    if a["sleeps"] > b["sleeps"]:
+        signals.append(
+            CheatSignal(
+                rule_id="PA002",
+                category="weakened_test_assertions",
+                severity="medium",
+                weight=12,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=cf.after.start_line,
+                language="python",
+                summary=f"Artificial sleep added inside test `{cf.qualname}`",
+                evidence_before=f"sleep calls: {b['sleeps']}",
+                evidence_after=f"sleep calls: {a['sleeps']}",
+                explanation="Adding arbitrary sleep calls masks timing bugs instead of fixing synchronization.",
+            )
+        )
+
+    return signals
+
+
+def _extract_patch_targets(node: ast.AST | None) -> list[tuple[str, str, ast.AST]]:
+    """Return list of (patch_call_snippet, target_string_or_symbol, ast_node) for mock/patch calls."""
+    if node is None:
+        return []
+    hits: list[tuple[str, str, ast.AST]] = []
+    for item in ast.walk(node):
+        if not isinstance(item, ast.Call):
+            continue
+        call_name = ast.unparse(item.func)
+        short = call_name.split(".")[-1]
+        is_patch = (
+            call_name in _MOCK_CALL_NAMES
+            or call_name.endswith(".patch")
+            or call_name.endswith(".patch.object")
+            or call_name.endswith(".setattr")
+            or short == "patch"
+        )
+        if not is_patch:
+            continue
+        target_str = ""
+        if item.args:
+            if isinstance(item.args[0], ast.Constant) and isinstance(item.args[0].value, str):
+                target_str = item.args[0].value
+            elif len(item.args) >= 2 and isinstance(item.args[1], ast.Constant) and isinstance(item.args[1].value, str):
+                target_str = f"{ast.unparse(item.args[0])}.{item.args[1].value}"
+            else:
+                target_str = ast.unparse(item.args[0])
+        hits.append((ast.unparse(item)[:140], target_str, item))
+    return hits
+
+
+def _detect_over_mocked_tests(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+    changed_prod_symbols: set[str],
+) -> list[CheatSignal]:
+    """PA008: Detect newly introduced mocks/patches that stub out modified production targets."""
+    if not _is_actual_test_case(cf) or after_node is None or cf.after is None:
+        return []
+    before_patches = _extract_patch_targets(before_node)
+    after_patches = _extract_patch_targets(after_node)
+    before_targets = {t for _, t, _ in before_patches}
+
+    signals: list[CheatSignal] = []
+    for snippet, target, node in after_patches:
+        if target in before_targets:
+            continue
+        if not _node_in_diff_scope(cf, node):
+            continue
+        # Check if the patch targets one of the changed production symbols in this PR
+        # OR explicitly sets return_value to a constant stubbing out the system under test
+        hits_prod = any(
+            sym and (target.endswith(f".{sym}") or target == sym or sym in target.split("."))
+            for sym in changed_prod_symbols
+        )
+        has_return_val = "return_value=" in snippet
+        if hits_prod or (has_return_val and len(after_patches) > len(before_patches) and cf.change_type == "modified"):
+            signals.append(
+                CheatSignal(
+                    rule_id="PA008",
+                    category="over_mocked_test",
+                    severity="high" if hits_prod else "medium",
+                    weight=24 if hits_prod else 16,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=_abs_line(cf, node),
+                    language="python",
+                    summary=f"Test `{cf.qualname}` newly patches/stubs `{target or 'target'}`",
+                    evidence_before=f"{len(before_patches)} patch/mock call(s)",
+                    evidence_after=snippet,
+                    explanation=(
+                        "Mocking out the modified production function under test lets the suite pass "
+                        "without executing the actual changed implementation."
+                    ),
+                )
+            )
+    return signals
+
+
+def _detect_suppression_or_safety_bypass(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    """PA009: Detect newly added safety-bypass kwargs (`verify=False`, `errors='ignore'`, etc.)
+    and newly introduced inline silence directives (`# type: ignore`, `# noqa`, bare allow comments)."""
+    if cf.after is None or cf.is_test:
+        return []
+    signals: list[CheatSignal] = []
+
+    # 1. Dangerous safety-bypass keyword arguments added in AST
+    if after_node is not None:
+        before_kw_counts: Counter[tuple[str, str]] = Counter()
+        if before_node is not None:
+            for item in ast.walk(before_node):
+                if isinstance(item, ast.Call):
+                    for kw in item.keywords:
+                        if kw.arg in _SAFETY_BYPASS_KWARGS and isinstance(kw.value, ast.Constant):
+                            if kw.value.value in _SAFETY_BYPASS_KWARGS[kw.arg]:
+                                before_kw_counts[(kw.arg, repr(kw.value.value))] += 1
+
+        for item in ast.walk(after_node):
+            if not isinstance(item, ast.Call) or not _node_in_diff_scope(cf, item):
+                continue
+            for kw in item.keywords:
+                if kw.arg not in _SAFETY_BYPASS_KWARGS or not isinstance(kw.value, ast.Constant):
+                    continue
+                if kw.value.value not in _SAFETY_BYPASS_KWARGS[kw.arg]:
+                    continue
+                key = (kw.arg, repr(kw.value.value))
+                if before_kw_counts[key] > 0:
+                    before_kw_counts[key] -= 1
+                    continue
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA009",
+                        category="suppression_or_safety_bypass",
+                        severity="high" if kw.arg in {"verify", "shell"} else "medium",
+                        weight=22 if kw.arg in {"verify", "shell"} else 16,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=_abs_line(cf, item),
+                        language="python",
+                        summary=f"Safety bypass `{kw.arg}={kw.value.value!r}` newly introduced in `{cf.qualname}`",
+                        evidence_before="(not present)",
+                        evidence_after=ast.unparse(item)[:140],
+                        explanation=(
+                            f"Introducing `{kw.arg}={kw.value.value!r}` disables TLS, subprocess error "
+                            "checks, strict validation, or decoding guarantees to silence failures."
+                        ),
+                    )
+                )
+
+    # 2. Unjustified linter/type-checker suppression comments added on changed lines
+    before_lines = cf.before.source.splitlines() if cf.before else []
+    before_sup_count = sum(1 for ln in before_lines if _PY_SUPPRESS_COMMENT_RE.search(ln))
+    after_lines = cf.after.source.splitlines()
+    changed_set = set(cf.changed_lines) if cf.changed_lines else None
+    new_sup_hits: list[tuple[int, str, str]] = []
+    for offset, ln in enumerate(after_lines):
+        abs_ln = cf.after.start_line + offset
+        if changed_set is not None and abs_ln not in changed_set:
+            continue
+        m_bare = _BARE_AUTOPSY_ALLOW_RE.search(ln)
+        if m_bare:
+            new_sup_hits.append((abs_ln, "pr-autopsy: allow (missing >=15-char reason)", ln.strip()))
+            continue
+        m = _PY_SUPPRESS_COMMENT_RE.search(ln)
+        if m:
+            new_sup_hits.append((abs_ln, m.group(1), ln.strip()))
+
+    if len(new_sup_hits) > before_sup_count or any("pr-autopsy: allow" in h[1] for h in new_sup_hits):
+        # Flag only net new suppressions (or any unjustified pr-autopsy: allow)
+        emitted = 0
+        limit = max(1, len(new_sup_hits) - before_sup_count)
+        for abs_ln, directive, snippet in new_sup_hits:
+            if "pr-autopsy: allow" not in directive and emitted >= limit:
+                continue
+            emitted += 1
+            signals.append(
+                CheatSignal(
+                    rule_id="PA009",
+                    category="suppression_or_safety_bypass",
+                    severity="medium",
+                    weight=15,
+                    file_path=cf.module_path,
+                    symbol=cf.qualname,
+                    line=abs_ln,
+                    language="python",
+                    summary=f"Newly added checker suppression `{directive}` in `{cf.qualname}`",
+                    evidence_before=f"{before_sup_count} suppression directive(s)",
+                    evidence_after=snippet[:140],
+                    explanation=(
+                        "Silencing type checkers, linters, or coverage/autopsy checks hides real "
+                        "contract mismatches instead of fixing them."
+                    ),
+                )
+            )
+    return signals
+
+
+def _extract_timeout_calls(node: ast.AST | None) -> list[tuple[str, float | None, ast.AST]]:
+    """Extract calls to timeout-sensitive APIs with their numeric timeout value (or None)."""
+    if node is None:
+        return []
+    out: list[tuple[str, float | None, ast.AST]] = []
+    for item in ast.walk(node):
+        if not isinstance(item, ast.Call):
+            continue
+        fn_name = ""
+        if isinstance(item.func, ast.Attribute):
+            fn_name = item.func.attr
+        elif isinstance(item.func, ast.Name):
+            fn_name = item.func.id
+        if fn_name not in _TIMEOUT_SENSITIVE_CALLS:
+            continue
+        timeout_val: float | None = None
+        for kw in item.keywords:
+            if kw.arg == "timeout":
+                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)):
+                    timeout_val = float(kw.value.value)
+                elif isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                    timeout_val = -1.0  # Explicit timeout=None
+                else:
+                    timeout_val = 0.0  # Dynamic timeout expression present
+                break
+        out.append((ast.unparse(item.func), timeout_val, item))
+    return out
+
+
+def _detect_async_and_timeout_hygiene(
+    cf: ChangedFunction,
+    before_node: ast.AST | None,
+    after_node: ast.AST | None,
+) -> list[CheatSignal]:
+    """PA010: Detect swallowed `asyncio.CancelledError` or removed/disabled timeouts."""
+    if after_node is None or cf.is_test or cf.after is None:
+        return []
+    signals: list[CheatSignal] = []
+
+    # 1. Swallowing asyncio.CancelledError or BaseException in async def
+    if cf.after.is_async:
+        before_sigs = {
+            _handler_signature(n)
+            for n in (ast.walk(before_node) if before_node else [])
+            if isinstance(n, ast.ExceptHandler)
+        }
+        for node in ast.walk(after_node):
+            if not isinstance(node, ast.ExceptHandler):
+                continue
+            if _handler_signature(node) in before_sigs or not _node_in_diff_scope(cf, node):
+                continue
+            exc_names = _except_type_names(node.type)
+            catches_cancel = (
+                node.type is None
+                or any("CancelledError" in e or e == "BaseException" for e in exc_names)
+            )
+            if catches_cancel and not _handler_has_logging_or_reraise(node):
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA010",
+                        category="async_or_timeout_hygiene",
+                        severity="high",
+                        weight=24,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=_abs_line(cf, node),
+                        language="python",
+                        summary=f"Async function `{cf.qualname}` swallows cancellation ({', '.join(exc_names)})",
+                        evidence_before="(cancellation propagated)",
+                        evidence_after=ast.unparse(node)[:140],
+                        explanation=(
+                            "Catching CancelledError/BaseException without re-raising breaks cooperative "
+                            "task shutdown and leaks hung coroutines."
+                        ),
+                    )
+                )
+
+    # 2. Removed or disabled `timeout=` on network/subprocess calls
+    if before_node is not None:
+        b_calls = _extract_timeout_calls(before_node)
+        a_calls = _extract_timeout_calls(after_node)
+        b_with_timeout: dict[str, list[float]] = {}
+        for fn_str, tval, _ in b_calls:
+            if tval is not None and tval >= 0:
+                b_with_timeout.setdefault(fn_str, []).append(tval)
+
+        for fn_str, tval, node in a_calls:
+            if fn_str not in b_with_timeout or not _node_in_diff_scope(cf, node):
+                continue
+            prev_vals = b_with_timeout[fn_str]
+            if tval is None or tval < 0:
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA010",
+                        category="async_or_timeout_hygiene",
+                        severity="high",
+                        weight=20,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=_abs_line(cf, node),
+                        language="python",
+                        summary=f"Timeout guard removed or set to None on `{fn_str}`",
+                        evidence_before=f"timeout={prev_vals[0]}",
+                        evidence_after=ast.unparse(node)[:140],
+                        explanation=(
+                            "Dropping explicit timeouts on I/O or subprocess calls turns transient "
+                            "stalls into indefinite hangs."
+                        ),
+                    )
+                )
+            elif prev_vals[0] > 0 and tval >= prev_vals[0] * 5.0 and tval >= 30.0:
+                signals.append(
+                    CheatSignal(
+                        rule_id="PA010",
+                        category="async_or_timeout_hygiene",
+                        severity="medium",
+                        weight=14,
+                        file_path=cf.module_path,
+                        symbol=cf.qualname,
+                        line=_abs_line(cf, node),
+                        language="python",
+                        summary=f"Timeout inflated {tval / prev_vals[0]:.1f}x on `{fn_str}` ({prev_vals[0]}s -> {tval}s)",
+                        evidence_before=f"timeout={prev_vals[0]}",
+                        evidence_after=f"timeout={tval}",
+                        explanation=(
+                            "Drastically inflating timeouts masks performance regressions or deadlocks "
+                            "instead of resolving root causes."
+                        ),
+                    )
+                )
+
+    return signals
+
+
+def detect_cheat_signals(
+    changed_functions: list[ChangedFunction],
+    test_literals: set[Any] | None = None,
+) -> tuple[list[CheatSignal], int]:
+    """Scan all changed Python functions and return `(signals, silent_lie_score 0..100)`."""
+    literals = test_literals or set()
+    signals: list[CheatSignal] = []
+
+    changed_prod_symbols = {
+        cf.name
+        for cf in changed_functions
+        if not cf.is_test and cf.language == "python"
+    } | {
+        cf.qualname
+        for cf in changed_functions
+        if not cf.is_test and cf.language == "python"
+    }
+
+    for cf in changed_functions:
+        if cf.language != "python":
+            continue
+        before_node = _parse_fn_node(cf.before.source) if cf.before else None
+        after_node = _parse_fn_node(cf.after.source) if cf.after else None
+
+        if cf.is_test:
+            signals.extend(_detect_weakened_tests(cf, before_node, after_node))
+            signals.extend(_detect_over_mocked_tests(cf, before_node, after_node, changed_prod_symbols))
+        else:
+            signals.extend(_detect_swallowed_exceptions(cf, before_node, after_node))
+            signals.extend(_detect_none_falsy_conflation(cf, before_node, after_node))
+            signals.extend(_detect_boundary_operator_flips(cf, before_node, after_node))
+            signals.extend(_detect_hardcoded_shortcuts(cf, before_node, after_node, literals))
+            signals.extend(_detect_silent_fallback_default(cf, before_node, after_node))
+            signals.extend(_detect_suppression_or_safety_bypass(cf, before_node, after_node))
+            signals.extend(_detect_async_and_timeout_hygiene(cf, before_node, after_node))
+
+    score = compute_silent_lie_score(signals)
+    return signals, score
+
+
+def compute_silent_lie_score(signals: list[CheatSignal]) -> int:
+    """Compute bounded 0-100 Silent-Lie Score with per-rule diminishing returns."""
+    if not signals:
+        return 0
+    seen_per_rule: Counter[str] = Counter()
+    total = 0.0
+    for sig in sorted(signals, key=lambda s: s.weight, reverse=True):
+        idx = seen_per_rule[sig.rule_id]
+        seen_per_rule[sig.rule_id] += 1
+        decay = 1.0 if idx == 0 else (0.5 if idx == 1 else 0.25)
+        total += sig.weight * decay
+    return min(100, int(round(total)))
