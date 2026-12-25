@@ -2,8 +2,6 @@
 
 **PR-Autopsy** is a standalone, English-first open-source counterfactual PR interrogator that detects AI-introduced silent regressions and test-gaming reward hacks via multi-language AST diffing (`PA001`–`PA010`) and isolated differential sandbox execution.
 
-The canonical source repository lives at `C:/Ansel_Work/05-自研工具/PR-Autopsy/`, with a Windows directory junction at `C:/Ansel_Work/06-找工作/04-作品集与外发/micro_cases/pr-autopsy` preserving zero-breakage compatibility with the sibling reliability suite (`DriftRadar`, `ChaosLLM`, `ContextMRI`).
-
 ## Core Engineering Principles
 
 1. **Deterministic First, Zero-Hallucination LLM Layer**: Core detection (`PA001`–`PA010`) and differential execution run 100% offline with zero external API calls. When `--use-llm` is enabled, LLM-proposed counterexamples are admitted into the report **only** after the isolated sandbox confirms a real before-vs-after behavioral divergence.
