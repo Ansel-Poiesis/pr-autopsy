@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Live Interactive Behavior Diff Card Demo
+    url: https://ansel-poiesis.github.io/pr-autopsy/
+    about: Explore a real PR-Autopsy Behavior Diff Card in your browser (Light/Dark + Side-by-Side Diff)
+  - name: Rules Reference (PA001-PA010 + PA-DYN)
+    url: https://github.com/Ansel-Poiesis/pr-autopsy/blob/main/docs/RULES_REFERENCE.md
+    about: Inspect rule rationale, false-positive guards, and inline allow syntax before filing a rule issue
+  - name: Backend & CI Integration Guide
+    url: https://github.com/Ansel-Poiesis/pr-autopsy/blob/main/docs/INTEGRATION_GUIDE.md
+    about: Configuration reference for .pr-autopsy.toml, GitHub Actions, GitLab CI, pre-commit, and MCP

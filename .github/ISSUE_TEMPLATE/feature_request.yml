@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new detection rule, language backend, or CI/Agent integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What real AI coding failure mode or developer workflow gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the rule logic, CLI interface, or integration behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example Before / After Case
+      description: Optional code example showing what should be caught and what should stay clean.

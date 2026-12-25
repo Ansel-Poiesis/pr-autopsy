@@ -1,0 +1,61 @@
+name: False Positive / False Negative
+description: Report a legitimate refactor flagged by a rule, or a silent regression missed by PR-Autopsy
+title: "[Rule]: "
+labels: ["rule-tuning"]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report Type
+      options:
+        - False Positive (clean code was flagged)
+        - False Negative (silent regression or test hack was missed)
+    validations:
+      required: true
+  - type: dropdown
+    id: rule
+    attributes:
+      label: Affected Rule
+      options:
+        - PA001 (SwallowedException)
+        - PA002 (WeakenedTestAssertions)
+        - PA003 (BoundaryOperatorFlip)
+        - PA004 (NoneFalsyConflation)
+        - PA005 (HardcodedTestShortcut)
+        - PA006 (SilentFallbackDefault)
+        - PA007 (PolicyInvariantDrift)
+        - PA008 (OverMockedTest)
+        - PA009 (SuppressionOrSafetyBypass)
+        - PA010 (AsyncOrTimeoutHygiene)
+        - PA-DYN (SandboxBehaviorDivergence)
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language
+      options:
+        - Python
+        - TypeScript / JavaScript
+        - Go
+    validations:
+      required: true
+  - type: textarea
+    id: before_code
+    attributes:
+      label: Before (Baseline Code)
+      placeholder: Paste the baseline function or test snippet
+    validations:
+      required: true
+  - type: textarea
+    id: after_code
+    attributes:
+      label: After (PR Code)
+      placeholder: Paste the modified function or test snippet
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Expected Verdict & Notes
+      description: Explain why this case should PASS or BLOCK.

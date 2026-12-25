@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a crash, incorrect sandbox behavior, or CLI/CI defect in PR-Autopsy
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please include a minimal reproduction so we can turn it into a permanent regression test.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Before / After Reproduction
+      description: Paste a minimal `before` and `after` snippet (or command invocation) that triggers the bug.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Node.js version (if TS/JS), and PR-Autopsy version.
+      placeholder: "Ubuntu 24.04 / Python 3.12 / Node 22 / pr-autopsy 2.4.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / traceback
+      render: shell
