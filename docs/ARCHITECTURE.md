@@ -1,4 +1,4 @@
-# PR-Autopsy v2.3 Architecture
+# PR-Autopsy v2.4 Architecture
 
 ## 1. Design Philosophy
 
@@ -81,9 +81,10 @@ Counterexamples are synthesized from five prioritized sources and transported ac
   4. Static unit-test call seeds & type-edge probes.
   5. Zero-hallucination LLM probes (`--use-llm`) verified in sandbox before admission.
 
-### 3.5 Parallel Isolated Differential Sandboxes (`sandbox_runner.py`, `_sandbox_worker.py`, `_ts_sandbox_worker.mjs`)
+### 3.5 Snapshot-Batch Isolated Differential Sandboxes (`sandbox_runner.py`, `_sandbox_worker.py`, `_ts_sandbox_worker.mjs`)
 
-- **Concurrent Execution**: Dispatches `(before, after)` subprocess pairs and multiple modified functions concurrently via `ThreadPoolExecutor(max_workers=min(4, ...))` with consecutive-timeout short-circuiting.
+- **Snapshot-Batch Execution**: Instead of spawning a fresh interpreter for every changed function, `sandbox_runner.py` dispatches all changed Python targets for `before` in a single isolated child process and all `after` targets in a single concurrent child process (caching module imports once per snapshot), and applies the exact same Snapshot-Batch pattern to Node.js TS/JS workers—all running in parallel via `ThreadPoolExecutor`. If any individual target triggers a batch timeout or worker crash, the runner automatically falls back to per-target isolated execution so one hanging function never hides divergences in fast sibling functions.
+- **Lazy CLI Startup**: `cli.py` defers loading `engine`, Tree-sitter grammars, and exporters until needed so lightweight commands (`--help`, `init`, `rules`, `explain`) start cleanly with minimal overhead.
 - **Python Worker**:
   - Auto-detects the target repository's `.venv`/`venv` interpreter (`--python` overrides) and natively supports both flat and `src/` package layouts.
   - Pre-allocates an `asyncio` event loop before activating the PEP 578 `sys.addaudithook` Audit Wall so `async def` functions run cleanly while import-time and call-time file writes, deletions, subprocess launches, and network sockets are blocked.
@@ -95,8 +96,8 @@ Counterexamples are synthesized from five prioritized sources and transported ac
 
 - **Minimum Witness Set Deduplication**: Collapses redundant duplicate probes per card to the shortest representative witness for each distinct `(delta_kind, before_exc, after_exc, before_type, after_type)` signature while preserving full raw deltas in `report.execution_deltas`.
 - **Cross-File Test-Gaming Escalation**: Combines high-severity test-gaming signals (`PA002`/`PA008`) on test files with verified runtime divergences in production code into an overall `BLOCK` verdict.
-- **Executable Regression Test Export (`--tests-out` & HTML one-click download)**: Synthesizes a standalone `unittest` + `pytest`-compatible Python test file (using AST-based identifier extraction for accurate imports of `Decimal`, `datetime`, `Enum`, and `@dataclass` types) that passes on `before` and immediately fails on `after`.
-- **Native GitHub Annotations & Rule Docs**: Emits `::error file=...,line=...,title=...::...` inline PR diff annotations (`--github-annotations`), OASIS SARIF 2.1.0 with `fullDescription`/`helpUri`/`partialFingerprints`, and built-in `pr-autopsy rules` / `pr-autopsy explain <RULE>` CLI documentation.
+- **Executable Regression Test Export (`--tests-out`, `--ts-tests-out` & HTML one-click download)**: Synthesizes standalone Python (`unittest` + `pytest`, AST-verified type imports) and zero-dependency Node.js (`node:test` + `node:assert/strict`) regression suites that pass on `before` and fail immediately on `after`.
+- **Native GitHub Annotations, Sticky PR Comments & Rule Docs**: Emits `::error file=...,line=...,title=...::...` inline PR diff annotations (`--github-annotations`), idempotent sticky PR comments (`<!-- pr-autopsy:sticky-comment -->` via `action.yml`), OASIS SARIF 2.1.0 with exact per-rule `docs/RULES_REFERENCE.md#<rule>` `helpUri` anchors, and built-in `pr-autopsy rules` / `pr-autopsy explain <RULE>` CLI documentation.
 
 ### 3.7 Security Boundary
 

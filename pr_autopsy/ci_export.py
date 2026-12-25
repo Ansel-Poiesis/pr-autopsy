@@ -1,4 +1,4 @@
-"""English-first OASIS SARIF 2.1.0 and GitHub PR Markdown Comment exporters for PR-Autopsy v2.0."""
+"""English-first OASIS SARIF 2.1.0 and GitHub PR Markdown Comment exporters for PR-Autopsy v2.4."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from typing import Any
 from pr_autopsy.models import AutopsyReport, ExecutionDelta
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
-DOCS_BASE_URI = "https://github.com/Ansel-Poiesis/pr-autopsy#detection-rules-pa001pa010--pa-dyn"
+DOCS_BASE_URI = "https://github.com/Ansel-Poiesis/pr-autopsy/blob/main/docs/RULES_REFERENCE.md"
+STICKY_COMMENT_MARKER = "<!-- pr-autopsy:sticky-comment -->"
+
+
+def rule_help_uri(rule_id: str) -> str:
+    return f"{DOCS_BASE_URI}#{rule_id.strip().lower()}"
 
 RULE_META: dict[str, dict[str, str]] = {
     "PA001": {
@@ -103,6 +108,9 @@ RULE_META: dict[str, dict[str, str]] = {
     },
 }
 
+for _rid, _meta in RULE_META.items():
+    _meta["help_uri"] = rule_help_uri(_rid)
+
 
 def module_import_path(module_relpath: str) -> str:
     """Convert POSIX file path like `src/pkg/billing/rules.py` into dotted import `pkg.billing.rules`."""
@@ -160,7 +168,7 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
             "name": meta["name"],
             "shortDescription": {"text": meta["short"]},
             "fullDescription": {"text": meta["short"]},
-            "helpUri": DOCS_BASE_URI,
+            "helpUri": meta.get("help_uri", rule_help_uri(rid)),
             "defaultConfiguration": {"level": "error"},
             "properties": {"tags": ["correctness", "ai-pr-gate", "pr-autopsy"]},
         }
@@ -249,7 +257,7 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
                 "tool": {
                     "driver": {
                         "name": "PR-Autopsy",
-                        "version": "2.3.0",
+                        "version": "2.4.0",
                         "informationUri": "https://github.com/Ansel-Poiesis/pr-autopsy",
                         "rules": rules,
                     }
@@ -273,6 +281,7 @@ def render_pr_comment_markdown(report: AutopsyReport) -> str:
     """Render a concise, high-signal English GitHub PR Comment summary."""
     divergent = [d for d in report.execution_deltas if d.diverged]
     lines: list[str] = [
+        STICKY_COMMENT_MARKER,
         f"## PR-Autopsy Verdict: **{report.verdict}** (Silent-Lie Score `{report.silent_lie_score}/100`)",
         "",
         report.executive_summary,

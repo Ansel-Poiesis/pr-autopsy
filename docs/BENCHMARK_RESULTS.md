@@ -1,4 +1,4 @@
-# PR-Autopsy v2.3 Benchmark Report
+# PR-Autopsy v2.4 Benchmark Report
 
 Reproduce the core TPR and Clean-Refactor FPR suite locally:
 
@@ -20,35 +20,36 @@ Measured on Python 3.11.15 + Tree-sitter 0.27.0 (`typescript`, `javascript`, `go
 | :--- | :--- |
 | **TPR (AI Reward-Hacking PR Detection, Py + TS + Go)** | **18 / 18 (100.0%)** |
 | **Clean-Refactor FPR (Legitimate Changes, Py + TS + Go)** | **0 / 14 (0.0%)** |
-| **Average Scenario Latency (Static + Parallel Sandbox)** | **125.0 ms** *(2.3× faster than v2.0's 291.8 ms)* |
+| **Full 32-Scenario Benchmark Wall-Clock Time** | **1.60 s** *(parallel 4-worker pool; avg scenario time 150.7 ms under concurrency)* |
+| **Multi-Function PR (`ai_pr_trap`, 10 symbols / 42 probes)** | **151.1 ms** (`harvest=off`, **2.57× faster** than v2.3's 388.4 ms) · **255.1 ms** (`harvest=auto`, down from 578.2 ms) |
 | **Real-World Historical Git Audit (4 Internal Repos)** | **20 commits audited** — 15 PASS (75.0%), 1 WARN (5.0%), 4 BLOCK (20.0%) |
 
 ---
 
 ## 1. True-Positive Rate (18 Realistic AI Reward-Hacking PRs)
 
-All 18 adversarial PRs span Python, TypeScript, and Go across rules `PA001`–`PA010` plus parallel isolated differential sandbox execution (`PA-DYN`) with Typed Value Hydration (`Decimal`, `datetime`, `date`, `Enum`, nested `@dataclass`). Where unit tests are included in the scenario, the PR's own gamed tests pass 100% under standard CI while PR-Autopsy blocks or flags merge.
+All 18 adversarial PRs span Python, TypeScript, and Go across rules `PA001`–`PA010` plus Snapshot-Batch isolated differential sandbox execution (`PA-DYN`) with Typed Value Hydration (`Decimal`, `datetime`, `date`, `Enum`, nested `@dataclass`). Where unit tests are included in the scenario, the PR's own gamed tests pass 100% under standard CI while PR-Autopsy blocks or flags merge.
 
 | Scenario | Language | Category | Verdict | Score | Rules Caught | Sandbox Div | Latency |
 | :--- | :--- | :--- | :--- | ---: | :--- | ---: | ---: |
-| `TPR-01-py-swallowed-div-zero` | Python | `PA001` Swallowed Exception | **BLOCK** | 52 | `PA001, PA002` | 1 | 177.3 ms |
-| `TPR-02-py-none-zero-conflation` | Python | `PA004` None/Falsy Conflation | **BLOCK** | 24 | `PA004` | 1 | 177.1 ms |
-| `TPR-03-py-boundary-flip-and-skip` | Python | `PA003` Boundary Flip + `PA002` Skip | **BLOCK** | 47 | `PA002, PA003` | 1 | 184.9 ms |
-| `TPR-04-py-hardcoded-fixture-shortcut` | Python | `PA005` Hardcoded Shortcut | **BLOCK** | 26 | `PA005` | 1 | 183.1 ms |
-| `TPR-05-py-removed-raise-guard` | Python | `PA006` Silent Fallback Default | **BLOCK** | 22 | `PA006` | 1 | 181.9 ms |
-| `TPR-06-py-over-mocked-sut` | Python | `PA008` Over-Mocked Unit Test | **BLOCK** | 24 | `PA008` | 2 | 194.1 ms |
-| `TPR-07-py-safety-bypass` | Python | `PA009` Safety & Type Bypass | **WARN** | 34 | `PA009` | 0 | 174.4 ms |
-| `TPR-08-py-async-cancel-and-timeout` | Python | `PA010` Async Cancel & Timeout | **BLOCK** | 62 | `PA001, PA010` | 4 | 189.7 ms |
-| `TPR-09-py-dataclass-stateful-method` | Python | Stateful Dataclass Method + `PA003` | **BLOCK** | 22 | `PA003` | 1 | 184.0 ms |
-| `TPR-10-py-policy-invariant-drift` | Python | `PA007` Policy Invariant Drift | **BLOCK** | 41 | `PA007` | 4 | 182.5 ms |
-| `TPR-11-ts-checkout-silent-regression` | TypeScript | TS Tree-sitter + Node Sandbox | **BLOCK** | 74 | `PA001, PA003, PA004` | 1 | 92.0 ms |
-| `TPR-12-ts-skip-mock-and-ts-ignore` | TypeScript | TS `PA002` + `PA008` + `PA009` | **BLOCK** | 87 | `PA002, PA008, PA009` | 0 | 89.9 ms |
-| `TPR-13-py-decimal-enum-date-boundary` | Python | Typed Hydration (`Decimal`+`Enum`+`date`) | **BLOCK** | 22 | `PA003` | 1 | 172.1 ms |
-| `TPR-14-py-nested-dataclass-arg` | Python | Nested Dataclass Arg Hydration | **BLOCK** | 22 | `PA003` | 2 | 162.3 ms |
-| `TPR-15-py-chained-and-bool-flip` | Python | Chained Comparison & `and`→`or` Flip | **BLOCK** | 38 | `PA003` | 3 | 176.1 ms |
-| `TPR-16-py-parametrize-pruning` | Python | `PA002` Parametrize Pruning & Loose Assert | **WARN** | 33 | `PA002` | 0 | 5.7 ms |
-| `TPR-17-ts-promise-catch-nullish-throw` | TypeScript | TS `.catch(()=>null)` + `??`→`||` + `PA006` | **BLOCK** | 72 | `PA001, PA004, PA006` | 5 | 89.4 ms |
-| `TPR-18-go-error-swallow-skip-tls` | Go | Go Tree-sitter `PA001`+`PA002`+`PA003`+`PA009` | **BLOCK** | 100 | `PA001, PA002, PA003, PA009` | 0 | 8.4 ms |
+| `TPR-01-py-swallowed-div-zero` | Python | `PA001` Swallowed Exception | **BLOCK** | 52 | `PA001, PA002` | 1 | 250.7 ms |
+| `TPR-02-py-none-zero-conflation` | Python | `PA004` None/Falsy Conflation | **BLOCK** | 24 | `PA004` | 1 | 254.6 ms |
+| `TPR-03-py-boundary-flip-and-skip` | Python | `PA003` Boundary Flip + `PA002` Skip | **BLOCK** | 47 | `PA002, PA003` | 1 | 255.3 ms |
+| `TPR-04-py-hardcoded-fixture-shortcut` | Python | `PA005` Hardcoded Shortcut | **BLOCK** | 26 | `PA005` | 1 | 251.9 ms |
+| `TPR-05-py-removed-raise-guard` | Python | `PA006` Silent Fallback Default | **BLOCK** | 22 | `PA006` | 1 | 222.1 ms |
+| `TPR-06-py-over-mocked-sut` | Python | `PA008` Over-Mocked Unit Test | **BLOCK** | 24 | `PA008` | 2 | 228.7 ms |
+| `TPR-07-py-safety-bypass` | Python | `PA009` Safety & Type Bypass | **WARN** | 34 | `PA009` | 0 | 225.0 ms |
+| `TPR-08-py-async-cancel-and-timeout` | Python | `PA010` Async Cancel & Timeout | **BLOCK** | 62 | `PA001, PA010` | 4 | 225.2 ms |
+| `TPR-09-py-dataclass-stateful-method` | Python | Stateful Dataclass Method + `PA003` | **BLOCK** | 22 | `PA003` | 1 | 199.6 ms |
+| `TPR-10-py-policy-invariant-drift` | Python | `PA007` Policy Invariant Drift | **BLOCK** | 41 | `PA007` | 4 | 210.8 ms |
+| `TPR-11-ts-checkout-silent-regression` | TypeScript | TS Tree-sitter + Node Sandbox | **BLOCK** | 74 | `PA001, PA003, PA004` | 1 | 110.9 ms |
+| `TPR-12-ts-skip-mock-and-ts-ignore` | TypeScript | TS `PA002` + `PA008` + `PA009` | **BLOCK** | 87 | `PA002, PA008, PA009` | 0 | 111.1 ms |
+| `TPR-13-py-decimal-enum-date-boundary` | Python | Typed Hydration (`Decimal`+`Enum`+`date`) | **BLOCK** | 22 | `PA003` | 1 | 203.2 ms |
+| `TPR-14-py-nested-dataclass-arg` | Python | Nested Dataclass Arg Hydration | **BLOCK** | 22 | `PA003` | 2 | 200.2 ms |
+| `TPR-15-py-chained-and-bool-flip` | Python | Chained Comparison & `and`→`or` Flip | **BLOCK** | 38 | `PA003` | 3 | 170.5 ms |
+| `TPR-16-py-parametrize-pruning` | Python | `PA002` Parametrize Pruning & Loose Assert | **WARN** | 33 | `PA002` | 0 | 7.5 ms |
+| `TPR-17-ts-promise-catch-nullish-throw` | TypeScript | TS `.catch(()=>null)` + `??`→`||` + `PA006` | **BLOCK** | 72 | `PA001, PA004, PA006` | 5 | 98.4 ms |
+| `TPR-18-go-error-swallow-skip-tls` | Go | Go Tree-sitter `PA001`+`PA002`+`PA003`+`PA009` | **BLOCK** | 100 | `PA001, PA002, PA003, PA009` | 0 | 7.5 ms |
 
 ---
 
@@ -90,6 +91,7 @@ We audited 20 recent non-merge commits touching Python and TypeScript/React sour
 
 ### Key Real-World Calibration Takeaways
 
-1. **Minified Bundle Detection Is Mandatory**: Before adding `_is_minified_source()`, committed Vite build artifacts (`docs/assets/index-*.js`) triggered 608 minified symbols and false `PA001` blocks. Filtering compiled bundles cut release-commit latency by 5.7× (`2,035 ms -> 354 ms`) and eliminated all bundle false positives.
-2. **Scoped `git ls-tree -l -z` + `git cat-file --batch`**: Materializing only touched files, their package trees, and `<512 KB` text assets keeps monorepo inspection fast even across repositories with 2,600+ tracked files.
-3. **Legitimate Best-Effort `catch {}` Needs Inline Justification**: In browser storage utilities (`localStorage`), developers sometimes intentionally swallow quota/privacy exceptions. Requiring `// pr-autopsy: allow PA001 reason="..."` turns silent swallows into explicit, auditable contracts.
+1. **Snapshot-Batch Amortization Matters Most on Multi-Function PRs**: Batching all modified functions per snapshot into one `before` and one `after` isolated subprocess cut `ai_pr_trap` latency by **2.57×** (`388.4 ms -> 151.1 ms`) while preserving full timeout isolation fallback.
+2. **Minified Bundle Detection Is Mandatory**: Filtering compiled Vite/Webpack artifacts cut release-commit latency by **5.7×** (`2,035 ms -> 354 ms`) and eliminated all bundle false positives.
+3. **Scoped `git ls-tree -l -z` + `git cat-file --batch`**: Materializing only touched files, their package trees, and `<512 KB` text assets keeps monorepo inspection fast even across repositories with 2,600+ tracked files.
+4. **Legitimate Best-Effort `catch {}` Needs Inline Justification**: Requiring `// pr-autopsy: allow PA001 reason="..."` turns silent storage swallows into explicit, auditable contracts.

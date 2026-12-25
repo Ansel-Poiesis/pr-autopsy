@@ -86,7 +86,17 @@ async function main() {
     const raw = await readStdin();
     if (!raw.trim()) return;
     const payload = JSON.parse(raw);
-    const { root_dir, module_relpath, qualname, cases, enable_audit_wall } = payload;
+    const { root_dir, enable_audit_wall } = payload;
+
+    const rawTargets = Array.isArray(payload.targets)
+      ? payload.targets
+      : [
+          {
+            module_relpath: payload.module_relpath,
+            qualname: payload.qualname,
+            cases: payload.cases || [],
+          },
+        ];
 
     if (enable_audit_wall) {
       // Block global fetch inside differential probes
@@ -95,54 +105,108 @@ async function main() {
       };
     }
 
-    const fullPath = path.resolve(root_dir, module_relpath);
-    const modUrl = pathToFileURL(fullPath).href;
-    const mod = await import(modUrl);
-
-    let targetFn = null;
-    if (qualname.includes(".")) {
-      const [clsName, methodName] = qualname.split(".", 2);
-      const Cls = mod[clsName] ?? mod.default?.[clsName];
-      if (!Cls) throw new Error(`Exported class '${clsName}' not found`);
-      const inst = new Cls();
-      targetFn = inst[methodName]?.bind(inst);
-    } else {
-      targetFn = mod[qualname] ?? (typeof mod.default === "function" ? mod.default : mod.default?.[qualname]);
-    }
-    if (typeof targetFn !== "function") {
-      throw new Error(`Exported callable '${qualname}' not found in ${module_relpath}`);
-    }
-
+    const moduleCache = new Map();
     const outcomes = {};
-    for (const c of cases) {
-      const callArgs = Array.isArray(c.args) ? decodeSentinel(structuredClone(c.args)) : [];
-      const t0 = performance.now();
-      try {
-        const res = await targetFn(...callArgs);
-        const dt = performance.now() - t0;
-        outcomes[c.case_id] = {
-          status: "ok",
-          return_repr: safeRepr(res),
-          return_type: typeOfValue(res),
-          return_json: safeJson(res),
-          exception_type: null,
-          exception_message: null,
-          post_args_repr: Object.fromEntries(callArgs.map((a, i) => [`arg${i}`, safeRepr(a)])),
-          duration_ms: Math.round(dt * 1000) / 1000,
-        };
-      } catch (err) {
-        const dt = performance.now() - t0;
+
+    for (const target of rawTargets) {
+      const { module_relpath, qualname, cases = [] } = target;
+      let modEntry = moduleCache.get(module_relpath);
+      if (!modEntry) {
+        try {
+          const fullPath = path.resolve(root_dir, module_relpath);
+          const modUrl = pathToFileURL(fullPath).href;
+          const mod = await import(modUrl);
+          modEntry = { ok: true, mod };
+        } catch (err) {
+          modEntry = { ok: false, err };
+        }
+        moduleCache.set(module_relpath, modEntry);
+      }
+
+      if (!modEntry.ok) {
+        const err = modEntry.err;
         const isSandbox = err instanceof SandboxViolationError || err?.code === "ERR_ACCESS_DENIED";
-        outcomes[c.case_id] = {
-          status: isSandbox ? "sandbox_blocked" : "exception",
-          return_repr: null,
-          return_type: null,
-          return_json: null,
-          exception_type: err?.name || "Error",
-          exception_message: String(err?.message || err),
-          post_args_repr: {},
-          duration_ms: Math.round(dt * 1000) / 1000,
-        };
+        for (const c of cases) {
+          outcomes[c.case_id] = {
+            status: isSandbox ? "sandbox_blocked" : "worker_error",
+            return_repr: null,
+            return_type: null,
+            return_json: null,
+            exception_type: err?.name || "WorkerError",
+            exception_message: String(err?.message || err),
+            post_args_repr: {},
+            duration_ms: 0,
+          };
+        }
+        continue;
+      }
+
+      let targetFn = null;
+      let resolveErr = null;
+      try {
+        const mod = modEntry.mod;
+        if (qualname.includes(".")) {
+          const [clsName, methodName] = qualname.split(".", 2);
+          const Cls = mod[clsName] ?? mod.default?.[clsName];
+          if (!Cls) throw new Error(`Exported class '${clsName}' not found`);
+          const inst = new Cls();
+          targetFn = inst[methodName]?.bind(inst);
+        } else {
+          targetFn = mod[qualname] ?? (typeof mod.default === "function" ? mod.default : mod.default?.[qualname]);
+        }
+        if (typeof targetFn !== "function") {
+          throw new Error(`Exported callable '${qualname}' not found in ${module_relpath}`);
+        }
+      } catch (err) {
+        resolveErr = err;
+      }
+
+      if (resolveErr) {
+        for (const c of cases) {
+          outcomes[c.case_id] = {
+            status: "worker_error",
+            return_repr: null,
+            return_type: null,
+            return_json: null,
+            exception_type: resolveErr?.name || "WorkerError",
+            exception_message: String(resolveErr?.message || resolveErr),
+            post_args_repr: {},
+            duration_ms: 0,
+          };
+        }
+        continue;
+      }
+
+      for (const c of cases) {
+        const callArgs = Array.isArray(c.args) ? decodeSentinel(structuredClone(c.args)) : [];
+        const t0 = performance.now();
+        try {
+          const res = await targetFn(...callArgs);
+          const dt = performance.now() - t0;
+          outcomes[c.case_id] = {
+            status: "ok",
+            return_repr: safeRepr(res),
+            return_type: typeOfValue(res),
+            return_json: safeJson(res),
+            exception_type: null,
+            exception_message: null,
+            post_args_repr: Object.fromEntries(callArgs.map((a, i) => [`arg${i}`, safeRepr(a)])),
+            duration_ms: Math.round(dt * 1000) / 1000,
+          };
+        } catch (err) {
+          const dt = performance.now() - t0;
+          const isSandbox = err instanceof SandboxViolationError || err?.code === "ERR_ACCESS_DENIED";
+          outcomes[c.case_id] = {
+            status: isSandbox ? "sandbox_blocked" : "exception",
+            return_repr: null,
+            return_type: null,
+            return_json: null,
+            exception_type: err?.name || "Error",
+            exception_message: String(err?.message || err),
+            post_args_repr: {},
+            duration_ms: Math.round(dt * 1000) / 1000,
+          };
+        }
       }
     }
 

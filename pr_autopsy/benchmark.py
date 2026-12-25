@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -780,8 +782,10 @@ def run_benchmark_suite(
     max_commits_per_repo: int = 15,
 ) -> dict[str, Any]:
     """Run the complete reproducible TPR + clean-refactor FPR + real Git commit benchmark."""
-    tpr_rows = [_run_scenario(sc) for sc in build_tpr_scenarios()]
-    fpr_rows = [_run_scenario(sc) for sc in build_clean_fpr_scenarios()]
+    workers = min(4, max(1, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tpr_rows = list(pool.map(_run_scenario, build_tpr_scenarios()))
+        fpr_rows = list(pool.map(_run_scenario, build_clean_fpr_scenarios()))
 
     real_git_rows: list[dict[str, Any]] = []
     for repo in extra_git_repos or []:
@@ -898,7 +902,7 @@ def render_benchmark_terminal(results: dict[str, Any], console: Console | None =
 def render_benchmark_markdown(results: dict[str, Any]) -> str:
     s = results["summary"]
     lines = [
-        "# PR-Autopsy v2.3 Benchmark Report",
+        "# PR-Autopsy v2.4 Benchmark Report",
         "",
         "Reproduce locally with `python -B -X utf8 -m pr_autopsy benchmark`.",
         "",

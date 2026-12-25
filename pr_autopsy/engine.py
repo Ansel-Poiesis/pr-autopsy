@@ -1,4 +1,4 @@
-"""End-to-end PR-Autopsy v2.3 orchestration engine."""
+"""End-to-end PR-Autopsy v2.4 orchestration engine."""
 
 from __future__ import annotations
 
@@ -206,7 +206,7 @@ def inspect_directories(
     file_renames: dict[str, str] | None = None,
     repo_root_hint: Path | None = None,
 ) -> AutopsyReport:
-    """Run the full PR-Autopsy v2.0 pipeline against two snapshot directories."""
+    """Run the full PR-Autopsy v2.4 pipeline against two snapshot directories."""
     before_dir = before_dir.resolve()
     after_dir = after_dir.resolve()
 

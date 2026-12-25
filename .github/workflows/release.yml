@@ -1,0 +1,56 @@
+name: Release Build & Optional PyPI Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -B -X utf8 -m build --outdir dist
+
+      - name: Smoke-test built wheel in isolated venv
+        run: |
+          python -m venv /tmp/release_smoke_venv
+          /tmp/release_smoke_venv/bin/pip install dist/*.whl
+          mkdir -p /tmp/release_smoke_cwd
+          cd /tmp/release_smoke_cwd
+          /tmp/release_smoke_venv/bin/pr-autopsy demo --tests-out test_reg.py
+          /tmp/release_smoke_venv/bin/pr-autopsy rules
+          test -f test_reg.py
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr-autopsy-dist
+          path: dist/
+
+  publish-pypi:
+    needs: build
+    if: ${{ vars.PYPI_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: pr-autopsy-dist
+          path: dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publisher
+        uses: pypa/gh-action-pypi-publish@release/v1

@@ -96,7 +96,7 @@ def load_config(root_dir: Path | None, explicit_config: Path | None = None) -> A
 
 def default_config_toml() -> str:
     """Render an annotated default `.pr-autopsy.toml` template."""
-    return """# PR-Autopsy v2.0 configuration
+    return """# PR-Autopsy v2.4 configuration
 # Place this file at the root of your repository.
 
 [pr_autopsy]

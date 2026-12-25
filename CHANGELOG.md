@@ -2,6 +2,25 @@
 
 All notable changes to **PR-Autopsy** are documented in this file.
 
+## [2.4.0] - 2026-12-25
+
+### Added
+- **Snapshot-Batch Differential Sandbox**: Batches all modified Python targets into one `before` and one `after` isolated subprocess (same for Node.js TS/JS targets), caching module imports once per snapshot and falling back automatically to per-target isolation on timeout/crash. Dramatically reduces multi-function PR latency while maintaining full side-effect isolation.
+- **TypeScript / JavaScript Executable Regression Test Generator (`--ts-tests-out`)**: Exports zero-dependency Node.js 22+ `node:test` + `node:assert/strict` regression test files (compatible with Vitest) locking baseline TS/JS return values and thrown errors; also available as an offline **Download TS tests (.mjs)** button inside the HTML Behavior Diff Card.
+- **HTML Behavior Diff Card v2.4 Upgrades**:
+  - **Light / Dark Mode Toggle** (`#theme-toggle`, warm daylight paper `#F6F6F4` ↔ high-contrast obsidian `#0D1117`, persisted in `localStorage`).
+  - **Side-by-Side Before/After Diff View** toggle alongside Unified diff inside every expanded card (stacks cleanly on mobile).
+  - **Multi-File Filter Dropdown (`#file-filter`)** and **Large-PR Anti-Bloat** (automatically omits verbose diff excerpts on clean `PASS` cards when a PR exceeds 25 changed symbols and caps diff length per card).
+- **Sticky PR Comment Action, Live Demo Pages & Release Workflows**:
+  - Added `post-comment: "true"` and `ts-tests-file` inputs to `action.yml`, idempotently updating a single PR comment (`<!-- pr-autopsy:sticky-comment -->`) even before enforcing `fail-on-block` exit code `2`.
+  - Added `.github/workflows/pages.yml` (auto-deploying interactive Behavior Diff Card live demo to GitHub Pages) and `.github/workflows/release.yml` (tag-triggered wheel build, isolated smoke test, and optional PyPI OIDC Trusted Publisher).
+- **Complete Manuals & Per-Rule SARIF Anchors**:
+  - Added [docs/RULES_REFERENCE.md](docs/RULES_REFERENCE.md) (`PA001`–`PA010` + `PA-DYN` across Python, TS/JS, and Go), [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) (CLI, exit codes, `.pr-autopsy.toml`, GitHub Actions, GitLab CI, `pre-commit`, MCP JSON-RPC, Python SDK), and [docs/BEHAVIOR_DIFF_CARD.md](docs/BEHAVIOR_DIFF_CARD.md) (30-second triage, scoring formula, interactive controls).
+  - Updated SARIF `helpUri` and `pr-autopsy explain` to link directly to `docs/RULES_REFERENCE.md#<rule-id>`.
+
+### Changed
+- **Lazy CLI Loading & Parallel Benchmark**: Deferred heavy engine/detector imports inside `cli.py` subcommands and parallelized the 32-scenario benchmark suite in `benchmark.py`.
+
 ## [2.3.0] - 2026-12-25
 
 ### Added

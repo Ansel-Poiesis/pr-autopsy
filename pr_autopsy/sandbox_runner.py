@@ -409,6 +409,213 @@ def compare_outcomes(
     )
 
 
+def _invoke_py_batch_worker(
+    root_dir: Path,
+    targets: list[tuple[str, str, list[CounterExample]]],
+    timeout_seconds: float,
+    enable_audit_wall: bool,
+    python_executable: str,
+) -> dict[str, ExecutionOutcome]:
+    """Execute multiple Python targets inside a single isolated snapshot subprocess.
+
+    Amortizes interpreter startup and module import costs across the entire PR snapshot.
+    Falls back cleanly to per-target isolated workers if any target triggers a batch timeout
+    or unrecoverable worker crash.
+    """
+    if len(targets) == 1:
+        mod_path, qualname, cases = targets[0]
+        return _invoke_py_worker(
+            root_dir, mod_path, qualname, cases, timeout_seconds, enable_audit_wall, python_executable
+        )
+
+    payload = {
+        "root_dir": str(root_dir.resolve()),
+        "enable_audit_wall": enable_audit_wall,
+        "targets": [
+            {
+                "module_relpath": mod_path,
+                "qualname": qualname,
+                "cases": [
+                    {
+                        "case_id": c.case_id,
+                        "args": c.args,
+                        "kwargs": c.kwargs,
+                        "init_kwargs": c.init_kwargs,
+                    }
+                    for c in cases
+                ],
+            }
+            for mod_path, qualname, cases in targets
+        ],
+    }
+    batch_timeout = min(max(timeout_seconds * 2.0, timeout_seconds + 2.0), max(timeout_seconds, 12.0))
+
+    with tempfile.TemporaryDirectory(prefix="pr_autopsy_batch_") as sandbox_cwd:
+        try:
+            proc = subprocess.run(
+                [python_executable, "-B", "-X", "utf8", str(_PY_WORKER_SCRIPT)],
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=sandbox_cwd,
+                env=_clean_env(),
+                timeout=batch_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            # Isolate the slow/hanging target without penalizing fast sibling functions
+            fallback: dict[str, ExecutionOutcome] = {}
+            for mod_path, qualname, cases in targets:
+                fallback.update(
+                    _invoke_py_worker(
+                        root_dir,
+                        mod_path,
+                        qualname,
+                        cases,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        python_executable,
+                    )
+                )
+            return fallback
+
+    try:
+        parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {}
+
+    if proc.returncode != 0 or not parsed.get("ok"):
+        # Batch crashed (e.g., os._exit / native segfault); isolate per target
+        fallback = {}
+        for mod_path, qualname, cases in targets:
+            fallback.update(
+                _invoke_py_worker(
+                    root_dir,
+                    mod_path,
+                    qualname,
+                    cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    python_executable,
+                )
+            )
+        return fallback
+
+    raw_outcomes: dict[str, dict[str, Any]] = parsed.get("outcomes", {})
+    out: dict[str, ExecutionOutcome] = {}
+    for _, _, cases in targets:
+        for c in cases:
+            out[c.case_id] = (
+                ExecutionOutcome.model_validate(raw_outcomes[c.case_id])
+                if c.case_id in raw_outcomes
+                else ExecutionOutcome(status="worker_error", exception_message="Missing outcome")
+            )
+    return out
+
+
+def _invoke_ts_batch_worker(
+    root_dir: Path,
+    targets: list[tuple[str, str, list[CounterExample]]],
+    timeout_seconds: float,
+    enable_audit_wall: bool,
+    node_executable: str,
+) -> dict[str, ExecutionOutcome]:
+    """Execute multiple TS/JS targets inside a single isolated Node.js snapshot subprocess."""
+    if len(targets) == 1:
+        mod_path, qualname, cases = targets[0]
+        return _invoke_ts_worker(
+            root_dir, mod_path, qualname, cases, timeout_seconds, enable_audit_wall, node_executable
+        )
+
+    payload = {
+        "root_dir": str(root_dir.resolve()),
+        "enable_audit_wall": enable_audit_wall,
+        "targets": [
+            {
+                "module_relpath": mod_path,
+                "qualname": qualname,
+                "cases": [{"case_id": c.case_id, "args": c.args} for c in cases],
+            }
+            for mod_path, qualname, cases in targets
+        ],
+    }
+    cmd = [node_executable]
+    if enable_audit_wall:
+        cmd.extend(
+            [
+                "--permission",
+                f"--allow-fs-read={root_dir.resolve()}",
+                f"--allow-fs-read={_TS_WORKER_SCRIPT.parent.resolve()}",
+            ]
+        )
+    cmd.append(str(_TS_WORKER_SCRIPT))
+    batch_timeout = min(max(timeout_seconds * 2.0, timeout_seconds + 2.0), max(timeout_seconds, 12.0))
+
+    with tempfile.TemporaryDirectory(prefix="pr_autopsy_ts_batch_") as sandbox_cwd:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=sandbox_cwd,
+                env=_clean_env(),
+                timeout=batch_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            fallback: dict[str, ExecutionOutcome] = {}
+            for mod_path, qualname, cases in targets:
+                fallback.update(
+                    _invoke_ts_worker(
+                        root_dir,
+                        mod_path,
+                        qualname,
+                        cases,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        node_executable,
+                    )
+                )
+            return fallback
+
+    try:
+        parsed = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {}
+
+    if proc.returncode != 0 or not parsed.get("ok"):
+        fallback = {}
+        for mod_path, qualname, cases in targets:
+            fallback.update(
+                _invoke_ts_worker(
+                    root_dir,
+                    mod_path,
+                    qualname,
+                    cases,
+                    timeout_seconds,
+                    enable_audit_wall,
+                    node_executable,
+                )
+            )
+        return fallback
+
+    raw_outcomes: dict[str, dict[str, Any]] = parsed.get("outcomes", {})
+    out: dict[str, ExecutionOutcome] = {}
+    for _, _, cases in targets:
+        for c in cases:
+            out[c.case_id] = (
+                ExecutionOutcome.model_validate(raw_outcomes[c.case_id])
+                if c.case_id in raw_outcomes
+                else ExecutionOutcome(status="worker_error", exception_message="Missing outcome")
+            )
+    return out
+
+
 def run_differential_sandbox(
     before_dir: Path,
     after_dir: Path,
@@ -419,87 +626,87 @@ def run_differential_sandbox(
     python_executable: str | None = None,
     enable_ts_sandbox: bool = True,
 ) -> list[ExecutionDelta]:
-    """Execute counterexamples against before & after snapshots in isolated subprocesses."""
+    """Execute counterexamples against before & after snapshots in isolated batch subprocesses."""
     if not cases:
         return []
 
     py_bin = python_executable or sys.executable
     node_bin = detect_node_executable() if enable_ts_sandbox else None
 
-    grouped: dict[tuple[str, str, str], list[CounterExample]] = {}
+    py_grouped: dict[tuple[str, str], list[CounterExample]] = {}
+    ts_grouped: dict[tuple[str, str], list[CounterExample]] = {}
     for case in cases:
-        grouped.setdefault((case.language, case.module_path, case.target_symbol), []).append(case)
+        if case.language == "python":
+            py_grouped.setdefault((case.module_path, case.target_symbol), []).append(case)
+        elif node_bin is not None and Path(case.module_path).suffix.lower() not in {".tsx", ".jsx"}:
+            ts_grouped.setdefault((case.module_path, case.target_symbol), []).append(case)
 
-    def _run_group(group_item: tuple[tuple[str, str, str], list[CounterExample]]) -> list[ExecutionDelta]:
-        (lang, module_path, qualname), fn_cases = group_item
-        if lang == "python":
-            with ThreadPoolExecutor(max_workers=2) as pair_pool:
-                f_before = pair_pool.submit(
-                    _invoke_py_worker,
-                    before_dir,
-                    module_path,
-                    qualname,
-                    fn_cases,
-                    timeout_seconds,
-                    enable_audit_wall,
-                    py_bin,
-                )
-                f_after = pair_pool.submit(
-                    _invoke_py_worker,
-                    after_dir,
-                    module_path,
-                    qualname,
-                    fn_cases,
-                    timeout_seconds,
-                    enable_audit_wall,
-                    py_bin,
-                )
-                before_outcomes = f_before.result()
-                after_outcomes = f_after.result()
-        elif node_bin is not None:
-            if Path(module_path).suffix.lower() in {".tsx", ".jsx"}:
-                return []
-            with ThreadPoolExecutor(max_workers=2) as pair_pool:
-                f_before = pair_pool.submit(
-                    _invoke_ts_worker,
-                    before_dir,
-                    module_path,
-                    qualname,
-                    fn_cases,
-                    timeout_seconds,
-                    enable_audit_wall,
-                    node_bin,
-                )
-                f_after = pair_pool.submit(
-                    _invoke_ts_worker,
-                    after_dir,
-                    module_path,
-                    qualname,
-                    fn_cases,
-                    timeout_seconds,
-                    enable_audit_wall,
-                    node_bin,
-                )
-                before_outcomes = f_before.result()
-                after_outcomes = f_after.result()
-        else:
-            return []
-
-        return [
-            compare_outcomes(case, before_outcomes[case.case_id], after_outcomes[case.case_id])
-            for case in fn_cases
-        ]
+    py_targets = [(m, q, cs) for (m, q), cs in py_grouped.items()]
+    ts_targets = [(m, q, cs) for (m, q), cs in ts_grouped.items()]
 
     all_deltas: list[ExecutionDelta] = []
-    items = list(grouped.items())
-    if len(items) <= 1:
-        for it in items:
-            all_deltas.extend(_run_group(it))
-    else:
-        max_workers = min(4, len(items), max(1, (os.cpu_count() or 2)))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for group_deltas in pool.map(_run_group, items):
-                all_deltas.extend(group_deltas)
+    futures: list[tuple[str, list[tuple[str, str, list[CounterExample]]], Any, Any]] = []
+
+    pool_size = (2 if py_targets else 0) + (2 if ts_targets else 0)
+    if pool_size == 0:
+        return []
+
+    with ThreadPoolExecutor(max_workers=pool_size) as pool:
+        if py_targets:
+            futures.append(
+                (
+                    "python",
+                    py_targets,
+                    pool.submit(
+                        _invoke_py_batch_worker,
+                        before_dir,
+                        py_targets,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        py_bin,
+                    ),
+                    pool.submit(
+                        _invoke_py_batch_worker,
+                        after_dir,
+                        py_targets,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        py_bin,
+                    ),
+                )
+            )
+        if ts_targets and node_bin is not None:
+            futures.append(
+                (
+                    "ts",
+                    ts_targets,
+                    pool.submit(
+                        _invoke_ts_batch_worker,
+                        before_dir,
+                        ts_targets,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        node_bin,
+                    ),
+                    pool.submit(
+                        _invoke_ts_batch_worker,
+                        after_dir,
+                        ts_targets,
+                        timeout_seconds,
+                        enable_audit_wall,
+                        node_bin,
+                    ),
+                )
+            )
+
+        for _, targets, f_before, f_after in futures:
+            before_outcomes = f_before.result()
+            after_outcomes = f_after.result()
+            for _, _, fn_cases in targets:
+                for case in fn_cases:
+                    all_deltas.append(
+                        compare_outcomes(case, before_outcomes[case.case_id], after_outcomes[case.case_id])
+                    )
 
     all_deltas.sort(
         key=lambda d: (

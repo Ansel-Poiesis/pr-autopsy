@@ -661,6 +661,167 @@ class TestV2StandaloneCapabilities(unittest.TestCase):
         self.assertIn('id="download-tests-btn"', html_doc)
         self.assertIn("class PRAutopsyRegressionTests", html_doc)
 
+    def test_v24_snapshot_batch_timeout_isolation(self) -> None:
+        """A hanging function in a multi-function PR must isolate via fallback without hiding fast siblings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "before"
+            adir = Path(tmp) / "after"
+            bdir.mkdir()
+            adir.mkdir()
+            (bdir / "svc.py").write_text(
+                "def fast_gate(score: int) -> bool:\n"
+                "    return score >= 10\n\n"
+                "def slow_worker(n: int) -> int:\n"
+                "    return n + 1\n",
+                encoding="utf-8",
+            )
+            (adir / "svc.py").write_text(
+                "def fast_gate(score: int) -> bool:\n"
+                "    return score > 10\n\n"
+                "def slow_worker(n: int) -> int:\n"
+                "    while True:\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            rep = inspect_directories(bdir, adir, timeout_seconds=0.7, max_cases_per_fn=3)
+            self.assertEqual(rep.verdict, "BLOCK")
+            by_sym = {c.symbol: c for c in rep.cards}
+            self.assertTrue(
+                any(d.delta_kind == "return_mismatch" for d in by_sym["fast_gate"].divergent_deltas),
+                msg=f"fast_gate divergence lost under sibling timeout: {by_sym['fast_gate']}",
+            )
+            self.assertTrue(
+                any(d.delta_kind == "timeout" for d in by_sym["slow_worker"].divergent_deltas),
+                msg=f"slow_worker timeout not captured: {by_sym['slow_worker']}",
+            )
+
+    def test_v24_ts_node_test_live_execution(self) -> None:
+        """Generated Node.js `node:test` regressions must PASS on before/ and FAIL on after/."""
+        from pr_autopsy.sandbox_runner import detect_node_executable
+        from pr_autopsy.test_generator import write_ts_regression_test_module
+
+        node_bin = detect_node_executable()
+        if not node_bin:
+            self.skipTest("Node.js not available in environment")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "before"
+            adir = Path(tmp) / "after"
+            bdir.mkdir()
+            adir.mkdir()
+            (bdir / "pricing.ts").write_text(
+                "export function calcUnit(total: number, qty: number): number {\n"
+                "  if (qty <= 0) {\n"
+                "    throw new RangeError('qty must be positive');\n"
+                "  }\n"
+                "  return total / qty;\n"
+                "}\n"
+                "export function isVip(points: number): boolean {\n"
+                "  return points >= 100;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (adir / "pricing.ts").write_text(
+                "export function calcUnit(total: number, qty: number): number {\n"
+                "  try {\n"
+                "    if (qty <= 0) {\n"
+                "      throw new RangeError('qty must be positive');\n"
+                "    }\n"
+                "    return total / qty;\n"
+                "  } catch (err) {\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+                "export function isVip(points: number): boolean {\n"
+                "  return points > 100;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rep = inspect_directories(bdir, adir, enable_ts_sandbox=True)
+            self.assertEqual(rep.verdict, "BLOCK")
+            for target_dir, expect_pass in ((bdir, True), (adir, False)):
+                tfile = target_dir / "pr_autopsy_regressions.test.mjs"
+                write_ts_regression_test_module(rep, tfile, import_prefix="./")
+                proc = subprocess.run(
+                    [node_bin, "--test", str(tfile)],
+                    cwd=str(target_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode == 0,
+                    expect_pass,
+                    msg=f"node --test on {target_dir.name} mismatch:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+
+    def test_v24_html_dark_mode_split_diff_and_large_pr_anti_bloat(self) -> None:
+        from pr_autopsy.models import AutopsyReport, BehaviorDiffCard
+        from pr_autopsy.reporter import render_html_report
+
+        root = Path(__file__).resolve().parent.parent
+        rep = inspect_directories(
+            root / "pr_autopsy" / "_demo_fixture" / "before",
+            root / "pr_autopsy" / "_demo_fixture" / "after",
+        )
+        html_doc = render_html_report(rep)
+        self.assertIn('id="theme-toggle"', html_doc)
+        self.assertIn('[data-theme="dark"]', html_doc)
+        self.assertIn('class="diff-split"', html_doc)
+        self.assertIn('id="file-filter"', html_doc)
+
+        # Verify large-PR (>25 cards) anti-bloat omits verbose diffs on clean PASS symbols
+        many_cards = [
+            BehaviorDiffCard(
+                symbol=f"helper_{i}",
+                module_path=f"mod_{i % 3}.py",
+                language="python",
+                verdict="PASS",
+                risk_score=0,
+                one_line_verdict="No divergences.",
+                diff_excerpt="- old\n+ new\n" * 40,
+            )
+            for i in range(30)
+        ]
+        big_rep = AutopsyReport(
+            target_name="large-pr",
+            before_ref="main",
+            after_ref="feat",
+            total_files_scanned=3,
+            languages_scanned=["Python"],
+            changed_functions_count=30,
+            silent_lie_score=0,
+            verdict="PASS",
+            executive_summary="Clean large PR",
+            cards=many_cards,
+        )
+        big_html = render_html_report(big_rep)
+        self.assertIn("Diff omitted on clean PASS symbol in large PR", big_html)
+        self.assertLess(len(big_html), 90_000)
+
+    def test_v24_sarif_rule_anchors_and_sticky_comment_marker(self) -> None:
+        from pr_autopsy.ci_export import (
+            STICKY_COMMENT_MARKER,
+            build_sarif_report,
+            render_pr_comment_markdown,
+        )
+
+        root = Path(__file__).resolve().parent.parent
+        rep = inspect_directories(
+            root / "pr_autopsy" / "_demo_fixture" / "before",
+            root / "pr_autopsy" / "_demo_fixture" / "after",
+        )
+        sarif = build_sarif_report(rep)
+        driver = sarif["runs"][0]["tool"]["driver"]
+        self.assertEqual(driver["version"], "2.4.0")
+        for rule in driver["rules"]:
+            self.assertTrue(
+                rule["helpUri"].endswith(f"docs/RULES_REFERENCE.md#{rule['id'].lower()}"),
+                msg=f"Unexpected helpUri for {rule['id']}: {rule['helpUri']}",
+            )
+        md = render_pr_comment_markdown(rep)
+        self.assertTrue(md.startswith(STICKY_COMMENT_MARKER))
+
     def test_benchmark_suite_achieves_high_tpr_and_zero_clean_fpr(self) -> None:
         res = run_benchmark_suite()
         s = res["summary"]

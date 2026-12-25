@@ -11,7 +11,7 @@ from typing import Any, Optional, TextIO
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
 
 SERVER_NAME = "pr-autopsy"
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.4.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [

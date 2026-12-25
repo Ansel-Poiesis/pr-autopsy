@@ -13,7 +13,13 @@ from rich.text import Text
 
 from pr_autopsy.ci_export import format_regression_test
 from pr_autopsy.models import AutopsyReport, BehaviorDiffCard
-from pr_autopsy.test_generator import generate_regression_test_module
+from pr_autopsy.test_generator import (
+    generate_regression_test_module,
+    generate_ts_regression_test_module,
+)
+
+_LARGE_PR_CARD_THRESHOLD = 25
+_MAX_DIFF_CHARS_PER_CARD = 6000
 
 _VERDICT_STYLES = {
     "BLOCK": "bold white on red3",
@@ -157,7 +163,68 @@ def _render_diff_html(diff_text: str) -> str:
     return "\n".join(lines_html)
 
 
-def _render_card_section(card: BehaviorDiffCard, idx: int) -> str:
+def _render_split_diff_html(diff_text: str) -> str:
+    """Render a side-by-side Before | After diff grid from unified diff text."""
+    if not diff_text.strip():
+        return '<div class="diff-empty">No textual diff recorded.</div>'
+    rows: list[str] = []
+    lines = diff_text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        if raw.startswith("+++") or raw.startswith("---"):
+            i += 1
+            continue
+        if raw.startswith("@@"):
+            rows.append(
+                f'<div class="split-row split-meta"><div class="split-cell mono">{_esc(raw)}</div>'
+                f'<div class="split-cell mono">{_esc(raw)}</div></div>'
+            )
+            i += 1
+            continue
+        if raw.startswith("-"):
+            dels: list[str] = []
+            while i < len(lines) and lines[i].startswith("-") and not lines[i].startswith("---"):
+                dels.append(lines[i][1:])
+                i += 1
+            adds: list[str] = []
+            while i < len(lines) and lines[i].startswith("+") and not lines[i].startswith("+++"):
+                adds.append(lines[i][1:])
+                i += 1
+            span = max(len(dels), len(adds))
+            for k in range(span):
+                left = dels[k] if k < len(dels) else ""
+                right = adds[k] if k < len(adds) else ""
+                l_cls = "split-cell mono diff-del" if k < len(dels) else "split-cell mono split-pad"
+                r_cls = "split-cell mono diff-add" if k < len(adds) else "split-cell mono split-pad"
+                rows.append(
+                    f'<div class="split-row"><div class="{l_cls}">{_esc(left) or "&nbsp;"}</div>'
+                    f'<div class="{r_cls}">{_esc(right) or "&nbsp;"}</div></div>'
+                )
+            continue
+        if raw.startswith("+"):
+            rows.append(
+                f'<div class="split-row"><div class="split-cell mono split-pad">&nbsp;</div>'
+                f'<div class="split-cell mono diff-add">{_esc(raw[1:]) or "&nbsp;"}</div></div>'
+            )
+            i += 1
+            continue
+        ctx = raw[1:] if raw.startswith(" ") else raw
+        rows.append(
+            f'<div class="split-row"><div class="split-cell mono">{_esc(ctx) or "&nbsp;"}</div>'
+            f'<div class="split-cell mono">{_esc(ctx) or "&nbsp;"}</div></div>'
+        )
+        i += 1
+    if not rows:
+        return '<div class="diff-empty">No textual diff recorded.</div>'
+    header = (
+        '<div class="split-row split-head"><div class="split-cell">Before (Baseline)</div>'
+        '<div class="split-cell">After (PR)</div></div>'
+    )
+    return f'<div class="diff-split">{header}{"".join(rows)}</div>'
+
+
+def _render_card_section(card: BehaviorDiffCard, idx: int, *, compact_pass_diff: bool = False) -> str:
     has_swallow = any(d.delta_kind == "exception_swallowed" for d in card.divergent_deltas)
     has_div = bool(card.divergent_deltas)
     has_ast = bool(card.silent_lie_signals)
@@ -223,7 +290,24 @@ def _render_card_section(card: BehaviorDiffCard, idx: int) -> str:
     search_haystack = f"{card.symbol} {card.module_path} {lang_code} " + " ".join(
         s.rule_id for s in card.silent_lie_signals
     )
-    return f"""<section class="symbol-row" id="sym-{idx}" data-verdict="{verdict_cls}" data-lang="{_esc(card.language)}" data-search="{_esc(search_haystack.lower())}" data-diverged="{str(has_div).lower()}" data-ast="{str(has_ast).lower()}" data-swallow="{str(has_swallow).lower()}">
+    raw_diff = card.diff_excerpt or ""
+    if compact_pass_diff and card.verdict == "PASS" and not has_div and not has_ast:
+        diff_body_html = (
+            '<div class="diff-empty">Diff omitted on clean PASS symbol in large PR to keep HTML compact.</div>'
+        )
+    else:
+        if len(raw_diff) > _MAX_DIFF_CHARS_PER_CARD:
+            raw_diff = raw_diff[:_MAX_DIFF_CHARS_PER_CARD] + "\n... [diff truncated for compact HTML]"
+        diff_body_html = (
+            f'<div class="diff-mode-bar">'
+            f'<button type="button" class="diff-mode-btn active" data-diff-card="{idx}" data-mode="split">Side-by-Side</button>'
+            f'<button type="button" class="diff-mode-btn" data-diff-card="{idx}" data-mode="unified">Unified</button>'
+            f'</div>'
+            f'<div class="diff-split-wrap" id="diff-split-{idx}">{_render_split_diff_html(raw_diff)}</div>'
+            f'<pre class="diff-view mono" id="diff-uni-{idx}" hidden>{_render_diff_html(raw_diff)}</pre>'
+        )
+
+    return f"""<section class="symbol-row" id="sym-{idx}" data-verdict="{verdict_cls}" data-file="{_esc(card.module_path)}" data-lang="{_esc(card.language)}" data-search="{_esc(search_haystack.lower())}" data-diverged="{str(has_div).lower()}" data-ast="{str(has_ast).lower()}" data-swallow="{str(has_swallow).lower()}">
   <div class="symbol-head">
     <div class="symbol-title-group">
       <span class="verdict-pill verdict-{verdict_cls}">{_esc(card.verdict)}</span>
@@ -243,7 +327,7 @@ def _render_card_section(card: BehaviorDiffCard, idx: int) -> str:
     {body_main}
   </div>
   <div class="diff-pane" id="diff-{idx}" hidden>
-    <pre class="diff-view mono">{_render_diff_html(card.diff_excerpt)}</pre>
+    {diff_body_html}
   </div>
 </section>"""
 
@@ -253,14 +337,30 @@ def render_html_report(report: AutopsyReport) -> str:
     diverged_total = sum(1 for d in report.execution_deltas if d.diverged)
     swallowed_total = sum(1 for d in report.execution_deltas if d.delta_kind == "exception_swallowed")
     verdict_cls = report.verdict.lower()
+    compact_pass = len(report.cards) > _LARGE_PR_CARD_THRESHOLD
 
-    cards_html = "\n".join(_render_card_section(card, i) for i, card in enumerate(report.cards))
+    cards_html = "\n".join(
+        _render_card_section(card, i, compact_pass_diff=compact_pass) for i, card in enumerate(report.cards)
+    )
     nav_items = "\n".join(
         f'<a class="jump-link jump-{c.verdict.lower()}" href="#sym-{i}">'
         f'<span class="mono">{_esc(c.symbol)}</span>'
         f'<span class="num">{c.risk_score}</span></a>'
         for i, c in enumerate(report.cards)
     )
+
+    file_counts: dict[str, int] = {}
+    for c in report.cards:
+        file_counts[c.module_path] = file_counts.get(c.module_path, 0) + 1
+    file_filter_html = ""
+    if len(file_counts) > 1:
+        opts = [f'<option value="">All Files ({len(file_counts)})</option>']
+        for fpath, cnt in sorted(file_counts.items()):
+            opts.append(f'<option value="{_esc(fpath)}">{_esc(fpath)} ({cnt})</option>')
+        file_filter_html = (
+            f'<select id="file-filter" class="search-box file-select" aria-label="Filter by file">'
+            f'{"".join(opts)}</select>'
+        )
 
     suppressions_html = ""
     if report.suppressed_signals:
@@ -282,15 +382,25 @@ def render_html_report(report: AutopsyReport) -> str:
 </section>"""
 
     py_has_divs = any(c.language == "python" and c.divergent_deltas for c in report.cards)
+    ts_has_divs = any(c.language in {"typescript", "javascript"} and c.divergent_deltas for c in report.cards)
     regression_py_json = json.dumps(
         generate_regression_test_module(report) if py_has_divs else "",
         ensure_ascii=False,
     ).replace("</", "<\\/")
-    download_btn_html = (
-        '<button type="button" class="filter-btn download-btn" id="download-tests-btn">Download tests (.py)</button>'
-        if py_has_divs
-        else ""
-    )
+    regression_ts_json = json.dumps(
+        generate_ts_regression_test_module(report) if ts_has_divs else "",
+        ensure_ascii=False,
+    ).replace("</", "<\\/")
+    download_btns: list[str] = []
+    if py_has_divs:
+        download_btns.append(
+            '<button type="button" class="filter-btn download-btn" id="download-tests-btn">Download tests (.py)</button>'
+        )
+    if ts_has_divs:
+        download_btns.append(
+            '<button type="button" class="filter-btn download-btn" id="download-ts-tests-btn">Download TS tests (.mjs)</button>'
+        )
+    download_btn_html = "".join(download_btns)
 
     report_meta_json = json.dumps(
         {
@@ -329,8 +439,38 @@ def render_html_report(report: AutopsyReport) -> str:
     --pass-bg: #ECFDF3;
     --pass-border: #ABEFC6;
     --accent: #1849A9;
+    --diff-bg: #FAFBFD;
+    --diff-add-bg: #ECFDF3;
+    --diff-add-ink: #065F46;
+    --diff-del-bg: #FEF3F2;
+    --diff-del-ink: #991B1B;
+    --diff-pad-bg: #F3F4F6;
     --sans: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
     --mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+  }}
+  [data-theme="dark"] {{
+    --bg: #0D1117;
+    --surface: #161B22;
+    --ink: #E6EDF3;
+    --muted: #9BA6B4;
+    --line: #2B333E;
+    --line-strong: #3D4754;
+    --block: #F97583;
+    --block-bg: #2C1519;
+    --block-border: #6E2730;
+    --warn: #F2B84B;
+    --warn-bg: #2B2112;
+    --warn-border: #6B4F1D;
+    --pass: #3FB950;
+    --pass-bg: #12281B;
+    --pass-border: #235937;
+    --accent: #58A6FF;
+    --diff-bg: #0F141B;
+    --diff-add-bg: #12281B;
+    --diff-add-ink: #7EE787;
+    --diff-del-bg: #2C1519;
+    --diff-del-ink: #FFA198;
+    --diff-pad-bg: #11161D;
   }}
   * {{ box-sizing: border-box; }}
   body {{
@@ -440,7 +580,7 @@ def render_html_report(report: AutopsyReport) -> str:
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }}
-  .download-btn {{
+  .filter-btn.download-btn {{
     border-color: var(--accent);
     color: var(--accent);
     font-weight: 600;
@@ -463,8 +603,18 @@ def render_html_report(report: AutopsyReport) -> str:
   }}
   .filter-btn.active {{
     background: var(--ink);
-    color: #FFFFFF;
+    color: var(--surface);
     border-color: var(--ink);
+  }}
+  .header-right {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }}
+  .file-select {{
+    min-width: 170px;
+    max-width: 260px;
   }}
   .copy-btn {{ font-size: 13px; padding: 7px 11px; }}
   .jump-rail {{
@@ -609,23 +759,85 @@ def render_html_report(report: AutopsyReport) -> str:
   .arrow {{ margin: 0 6px; color: var(--muted); }}
   .action-cell {{ text-align: right; }}
   .diff-pane {{ margin-top: 14px; }}
+  .diff-mode-bar {{
+    display: flex;
+    gap: 6px;
+    margin-bottom: 8px;
+  }}
+  .diff-mode-btn {{
+    font-family: var(--sans);
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--muted);
+    cursor: pointer;
+  }}
+  .diff-mode-btn.active {{
+    background: var(--ink);
+    color: var(--surface);
+    border-color: var(--ink);
+  }}
+  .diff-split {{
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow-x: auto;
+    background: var(--diff-bg);
+    font-size: 13px;
+    line-height: 1.5;
+  }}
+  .split-row {{
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    border-bottom: 1px solid var(--line);
+  }}
+  .split-row:last-child {{ border-bottom: 0; }}
+  .split-head {{
+    background: var(--bg);
+    font-weight: 600;
+    color: var(--muted);
+    font-size: 12px;
+  }}
+  .split-meta {{
+    background: var(--bg);
+    color: var(--accent);
+    font-weight: 600;
+  }}
+  .split-cell {{
+    padding: 3px 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border-right: 1px solid var(--line);
+  }}
+  .split-cell:last-child {{ border-right: 0; }}
+  .split-pad {{ background: var(--diff-pad-bg); }}
   .diff-view {{
     margin: 0;
     padding: 12px 14px;
     border: 1px solid var(--line);
     border-radius: 6px;
-    background: #FAFBFD;
+    background: var(--diff-bg);
     font-size: 13px;
     line-height: 1.55;
     overflow-x: auto;
   }}
-  .diff-add {{ background: #ECFDF3; color: #065F46; }}
-  .diff-del {{ background: #FEF3F2; color: #991B1B; }}
+  .diff-add {{ background: var(--diff-add-bg); color: var(--diff-add-ink); }}
+  .diff-del {{ background: var(--diff-del-bg); color: var(--diff-del-ink); }}
   .diff-meta {{ color: var(--accent); font-weight: 600; }}
+  .diff-empty {{
+    color: var(--muted);
+    font-size: 13px;
+    padding: 10px 12px;
+    border: 1px dashed var(--line-strong);
+    border-radius: 6px;
+  }}
   .clean-note {{ color: var(--pass); margin: 6px 0 0; font-size: 15px; }}
   @media (max-width: 760px) {{
     .kpi-strip {{ grid-template-columns: repeat(2, 1fr); }}
     .kpi-cell {{ border-bottom: 1px solid var(--line); }}
+    .split-row {{ grid-template-columns: 1fr; }}
+    .split-cell {{ border-right: 0; border-bottom: 1px solid var(--line); }}
   }}
 </style>
 </head>
@@ -636,7 +848,10 @@ def render_html_report(report: AutopsyReport) -> str:
       <span class="verdict-pill verdict-{verdict_cls}">{_esc(report.verdict)}</span>
       <h1>PR-Autopsy Behavior Diff Card: {_esc(report.target_name)}</h1>
     </div>
-    <div class="ref-line mono num">{_esc(report.generated_at)}</div>
+    <div class="header-right">
+      <div class="ref-line mono num">{_esc(report.generated_at)}</div>
+      <button type="button" class="filter-btn" id="theme-toggle" aria-label="Toggle color theme">Dark Mode</button>
+    </div>
   </header>
 
   <section class="kpi-strip" aria-label="Autopsy metrics">
@@ -665,6 +880,7 @@ def render_html_report(report: AutopsyReport) -> str:
       <button type="button" class="filter-btn" data-filter="ast">AST Signals</button>
       <button type="button" class="filter-btn" data-filter="swallow">Swallowed Exceptions</button>
       <input type="search" id="symbol-search" class="search-box" placeholder="Filter symbol, file, or rule..." aria-label="Filter symbols">
+      {file_filter_html}
       {download_btn_html}
     </div>
     <div class="ref-line">{_esc(report.executive_summary)}</div>
@@ -681,8 +897,35 @@ def render_html_report(report: AutopsyReport) -> str:
 <script>
 const REPORT_META = {report_meta_json};
 const REGRESSION_PY = {regression_py_json};
+const REGRESSION_TS = {regression_ts_json};
 let activeMode = 'all';
 let activeQuery = '';
+let activeFile = '';
+
+function setTheme(theme) {{
+  const root = document.documentElement;
+  if (theme === 'dark') {{
+    root.setAttribute('data-theme', 'dark');
+  }} else {{
+    root.removeAttribute('data-theme');
+  }}
+  const btn = document.getElementById('theme-toggle');
+  if (btn) btn.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+  try {{ localStorage.setItem('pr-autopsy-theme', theme); }} catch (_e) {{}}
+}}
+
+try {{
+  const savedTheme = localStorage.getItem('pr-autopsy-theme');
+  if (savedTheme === 'dark' || savedTheme === 'light') setTheme(savedTheme);
+}} catch (_e) {{}}
+
+const themeBtn = document.getElementById('theme-toggle');
+if (themeBtn) {{
+  themeBtn.addEventListener('click', () => {{
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    setTheme(isDark ? 'light' : 'dark');
+  }});
+}}
 
 function applyFilters() {{
   document.querySelectorAll('.symbol-row').forEach((row) => {{
@@ -691,7 +934,8 @@ function applyFilters() {{
       || (activeMode === 'ast' && row.dataset.ast === 'true')
       || (activeMode === 'swallow' && row.dataset.swallow === 'true');
     const qOk = !activeQuery || (row.dataset.search || '').includes(activeQuery);
-    row.hidden = !(modeOk && qOk);
+    const fOk = !activeFile || row.dataset.file === activeFile;
+    row.hidden = !(modeOk && qOk && fOk);
   }});
 }}
 
@@ -712,20 +956,54 @@ if (searchInput) {{
   }});
 }}
 
+const fileSelect = document.getElementById('file-filter');
+if (fileSelect) {{
+  fileSelect.addEventListener('change', () => {{
+    activeFile = fileSelect.value || '';
+    applyFilters();
+  }});
+}}
+
+function triggerDownload(content, filename, mime) {{
+  const blob = new Blob([content], {{ type: mime }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}}
+
 const dlBtn = document.getElementById('download-tests-btn');
 if (dlBtn && REGRESSION_PY) {{
   dlBtn.addEventListener('click', () => {{
-    const blob = new Blob([REGRESSION_PY], {{ type: 'text/x-python;charset=utf-8' }});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'test_pr_autopsy_regressions.py';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerDownload(REGRESSION_PY, 'test_pr_autopsy_regressions.py', 'text/x-python;charset=utf-8');
   }});
 }}
+const dlTsBtn = document.getElementById('download-ts-tests-btn');
+if (dlTsBtn && REGRESSION_TS) {{
+  dlTsBtn.addEventListener('click', () => {{
+    triggerDownload(REGRESSION_TS, 'pr_autopsy_regressions.test.mjs', 'text/javascript;charset=utf-8');
+  }});
+}}
+
+document.querySelectorAll('.diff-mode-btn').forEach((btn) => {{
+  btn.addEventListener('click', () => {{
+    const idx = btn.dataset.diffCard;
+    const mode = btn.dataset.mode;
+    const bar = btn.parentElement;
+    if (bar) bar.querySelectorAll('.diff-mode-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    const splitEl = document.getElementById(`diff-split-${{idx}}`);
+    const uniEl = document.getElementById(`diff-uni-${{idx}}`);
+    if (splitEl && uniEl) {{
+      splitEl.hidden = mode !== 'split';
+      uniEl.hidden = mode !== 'unified';
+    }}
+  }});
+}});
 document.querySelectorAll('.diff-toggle').forEach((btn) => {{
   btn.addEventListener('click', () => {{
     const target = document.getElementById(btn.dataset.target);

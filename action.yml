@@ -54,6 +54,18 @@ inputs:
     description: "Optional path to write executable Python regression tests locking baseline contracts."
     required: false
     default: ""
+  ts-tests-file:
+    description: "Optional path to write executable Node.js (node:test) TS/JS regression tests."
+    required: false
+    default: ""
+  post-comment:
+    description: "Idempotently post/update a sticky PR comment with the Behavior Diff summary (requires pull-requests: write)."
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used when post-comment is true."
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   verdict:
@@ -120,6 +132,9 @@ runs:
         if [ -n "${{ inputs.tests-file }}" ]; then
           ARGS+=(--tests-out "${{ inputs.tests-file }}")
         fi
+        if [ -n "${{ inputs.ts-tests-file }}" ]; then
+          ARGS+=(--ts-tests-out "${{ inputs.ts-tests-file }}")
+        fi
         set +e
         pr-autopsy "${ARGS[@]}"
         RC=$?
@@ -136,6 +151,36 @@ runs:
           exit "$RC"
         fi
 
+        echo "rc=${RC}" >> "$GITHUB_OUTPUT"
+
+    - name: Post or Update Sticky PR Comment
+      if: ${{ always() && inputs.post-comment == 'true' && github.event.pull_request.number != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_FILE: ${{ inputs.comment-file }}
+        REPO_SLUG: ${{ github.repository }}
+      run: |
+        if [ ! -f "$COMMENT_FILE" ]; then
+          echo "No PR comment file found at $COMMENT_FILE; skipping sticky comment."
+          exit 0
+        fi
+        EXISTING_ID=$(gh api "repos/${REPO_SLUG}/issues/${PR_NUMBER}/comments" --paginate \
+          --jq '[.[] | select(.body | contains("<!-- pr-autopsy:sticky-comment -->"))][0].id // empty')
+        if [ -n "$EXISTING_ID" ]; then
+          gh api -X PATCH "repos/${REPO_SLUG}/issues/comments/${EXISTING_ID}" -F "body=@${COMMENT_FILE}" >/dev/null
+          echo "Updated sticky PR-Autopsy comment #${EXISTING_ID}."
+        else
+          gh api -X POST "repos/${REPO_SLUG}/issues/${PR_NUMBER}/comments" -F "body=@${COMMENT_FILE}" >/dev/null
+          echo "Posted new sticky PR-Autopsy comment on PR #${PR_NUMBER}."
+        fi
+
+    - name: Enforce Gate Exit Code
+      shell: bash
+      run: |
+        RC="${{ steps.run-autopsy.outputs.rc }}"
+        VERDICT="${{ steps.run-autopsy.outputs.verdict }}"
         if [ "$RC" -ne 0 ]; then
           exit "$RC"
         fi

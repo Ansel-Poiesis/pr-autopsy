@@ -1,32 +1,24 @@
-"""Typer CLI entry points for PR-Autopsy v2.3 (`demo`, `inspect`, `init`, `rules`, `explain`, `benchmark`, `mcp`)."""
+"""Typer CLI entry points for PR-Autopsy v2.4 (`demo`, `inspect`, `init`, `rules`, `explain`, `benchmark`, `mcp`)."""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import typer
-from rich.console import Console
-
-from pr_autopsy.ci_export import (
-    RULE_META,
-    render_github_annotations,
-    write_pr_comment_markdown,
-    write_sarif_report,
-)
-from pr_autopsy.config import write_default_config
-from pr_autopsy.engine import inspect_directories, inspect_git_repo
-from pr_autopsy.mcp_server import serve_stdio
-from pr_autopsy.reporter import render_terminal_report, write_html_report, write_json_report
-from pr_autopsy.test_generator import write_regression_test_module
 
 app = typer.Typer(
     name="pr-autopsy",
-    help="PR-Autopsy v2.3 — Counterfactual PR interrogator catching AI silent regressions & test-gaming reward hacks.",
+    help="PR-Autopsy v2.4 — Counterfactual PR interrogator catching AI silent regressions & test-gaming reward hacks.",
     add_completion=False,
 )
-console = Console(width=120 if not sys.stdout.isatty() else None)
+
+
+def _console() -> Any:
+    from rich.console import Console
+
+    return Console(width=120 if not sys.stdout.isatty() else None)
 
 
 def _package_dir() -> Path:
@@ -60,6 +52,9 @@ def init(
     force: bool = typer.Option(False, "--force", help="Overwrite an existing `.pr-autopsy.toml`."),
 ) -> None:
     """Scaffold a default `.pr-autopsy.toml` configuration file in a repository."""
+    from pr_autopsy.config import write_default_config
+
+    console = _console()
     try:
         out = write_default_config(target, overwrite=force)
     except FileExistsError as exc:
@@ -85,7 +80,7 @@ def demo(
     tests_out: Optional[Path] = typer.Option(
         None,
         "--tests-out",
-        help="Optional output path for an executable unittest/pytest regression test file.",
+        help="Optional output path for an executable Python unittest/pytest regression test file.",
     ),
     harvest_tests: str = typer.Option(
         "auto", "--harvest-tests", help="Runtime test seed harvesting mode: off | auto | unittest | pytest."
@@ -95,6 +90,12 @@ def demo(
     ),
 ) -> None:
     """Run PR-Autopsy on the bundled `ai_pr_trap` AI reward-hacking scenario."""
+    from pr_autopsy.ci_export import write_pr_comment_markdown, write_sarif_report
+    from pr_autopsy.engine import inspect_directories
+    from pr_autopsy.reporter import render_terminal_report, write_html_report, write_json_report
+    from pr_autopsy.test_generator import write_regression_test_module
+
+    console = _console()
     pair = _resolve_demo_fixture()
     if pair is None:
         console.print("[bold red]Bundled demo fixture not found.[/bold red]")
@@ -183,7 +184,12 @@ def inspect(
     tests_out: Optional[Path] = typer.Option(
         None,
         "--tests-out",
-        help="Optional path to export an executable unittest/pytest regression test file locking baseline behavior.",
+        help="Optional path to export an executable Python unittest/pytest regression test file.",
+    ),
+    ts_tests_out: Optional[Path] = typer.Option(
+        None,
+        "--ts-tests-out",
+        help="Optional path to export an executable Node.js (`node:test`) TS/JS regression test file.",
     ),
     max_cases: Optional[int] = typer.Option(
         None, "--max-cases", min=1, max=64, help="Maximum counterexamples per modified function."
@@ -207,6 +213,19 @@ def inspect(
     ),
 ) -> None:
     """Interrogate either a before/after directory pair or two Git refs (or uncommitted working tree)."""
+    from pr_autopsy.ci_export import (
+        render_github_annotations,
+        write_pr_comment_markdown,
+        write_sarif_report,
+    )
+    from pr_autopsy.engine import inspect_directories, inspect_git_repo
+    from pr_autopsy.reporter import render_terminal_report, write_html_report, write_json_report
+    from pr_autopsy.test_generator import (
+        write_regression_test_module,
+        write_ts_regression_test_module,
+    )
+
+    console = _console()
     ts_flag = False if no_ts_sandbox else None
     if working_tree:
         repo = repo or Path(".")
@@ -263,7 +282,11 @@ def inspect(
 
     if tests_out is not None:
         write_regression_test_module(report, tests_out)
-        console.print(f"[dim]Executable regression tests saved:[/dim] {tests_out}")
+        console.print(f"[dim]Executable Python regression tests saved:[/dim] {tests_out}")
+
+    if ts_tests_out is not None:
+        write_ts_regression_test_module(report, ts_tests_out)
+        console.print(f"[dim]Executable TS/JS node:test regression tests saved:[/dim] {ts_tests_out}")
 
     if github_annotations:
         ann = render_github_annotations(report)
@@ -279,6 +302,9 @@ def rules() -> None:
     """List all built-in PR-Autopsy static and dynamic detection rules."""
     from rich.table import Table
 
+    from pr_autopsy.ci_export import RULE_META
+
+    console = _console()
     tbl = Table(title="PR-Autopsy Detection Rules (PA001-PA010 + PA-DYN)", expand=True)
     tbl.add_column("Rule", style="bold red", width=7, no_wrap=True)
     tbl.add_column("Name", style="bold", width=26)
@@ -296,6 +322,9 @@ def explain(
     """Show detailed rationale, bad/good examples, and inline suppression syntax for a rule."""
     from rich.panel import Panel
 
+    from pr_autopsy.ci_export import RULE_META
+
+    console = _console()
     key = rule_id.strip().upper()
     meta = RULE_META.get(key)
     if meta is None:
@@ -307,7 +336,8 @@ def explain(
         f"[bold]Summary:[/bold] {meta['short']}\n\n"
         f"[bold red]Suspicious pattern:[/bold red]\n{meta.get('bad', '')}\n\n"
         f"[bold green]Preferred pattern:[/bold green]\n{meta.get('good', '')}\n\n"
-        f"[bold cyan]Justified exemption:[/bold cyan]\n{meta.get('allow', '')}"
+        f"[bold cyan]Justified exemption:[/bold cyan]\n{meta.get('allow', '')}\n\n"
+        f"[dim]Docs:[/dim] {meta.get('help_uri', '')}"
     )
     console.print(Panel(body, title=f"PR-Autopsy Rule {key}", border_style="cyan"))
 
@@ -328,14 +358,15 @@ def benchmark(
     ),
 ) -> None:
     """Run reproducible TPR (AI reward-hacking detection) and FPR (clean refactor/commit) benchmarks."""
+    import json
+
     from pr_autopsy.benchmark import render_benchmark_markdown, render_benchmark_terminal, run_benchmark_suite
 
+    console = _console()
     results = run_benchmark_suite(extra_git_repos=extra_repo, max_commits_per_repo=max_commits)
     render_benchmark_terminal(results, console=console)
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
-        import json
-
         json_out.write_text(json.dumps(results, indent=2), encoding="utf-8")
         console.print(f"[dim]Benchmark JSON saved:[/dim] {json_out}")
     if md_out is not None:
@@ -347,4 +378,6 @@ def benchmark(
 @app.command()
 def mcp() -> None:
     """Run zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for IDE and coding agents."""
+    from pr_autopsy.mcp_server import serve_stdio
+
     serve_stdio()

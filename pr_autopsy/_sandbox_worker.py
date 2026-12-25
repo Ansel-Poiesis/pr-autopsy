@@ -508,10 +508,18 @@ def main() -> int:
             return 0
         payload = json.loads(raw_input)
         root_dir = payload["root_dir"]
-        module_relpath = payload["module_relpath"]
-        qualname = payload["qualname"]
-        cases = payload["cases"]
         use_wall = bool(payload.get("enable_audit_wall", True))
+
+        # Support both Snapshot-Batch payloads (`targets: [...]`) and legacy single-target payloads.
+        raw_targets = payload.get("targets")
+        if raw_targets is None:
+            raw_targets = [
+                {
+                    "module_relpath": payload["module_relpath"],
+                    "qualname": payload["qualname"],
+                    "cases": payload["cases"],
+                }
+            ]
 
         # Pre-allocate an event loop BEFORE activating the PEP 578 audit wall so
         # async functions execute cleanly without tripping internal loop socket setup.
@@ -520,44 +528,73 @@ def main() -> int:
 
         if use_wall:
             _install_audit_hook()
-            _WALL_ACTIVE = True
-        try:
-            module = _load_target_module(root_dir, module_relpath)
-        except SandboxViolationError as exc:
-            _WALL_ACTIVE = False
-            loop.close()
-            outcomes = {
-                c["case_id"]: {
-                    "status": "sandbox_blocked",
-                    "return_repr": None,
-                    "return_type": None,
-                    "return_json": None,
-                    "exception_type": type(exc).__qualname__,
-                    "exception_message": f"Import-time violation: {exc}",
-                    "post_args_repr": {},
-                    "duration_ms": 0.0,
-                }
-                for c in cases
-            }
-            sys.stdout.write(json.dumps({"ok": True, "outcomes": outcomes}, ensure_ascii=False))
-            sys.stdout.flush()
-            return 0
-        finally:
-            _WALL_ACTIVE = False
 
+        module_cache: dict[str, tuple[str, Any]] = {}
         outcomes: dict[str, dict[str, Any]] = {}
         try:
-            for case in cases:
-                outcomes[case["case_id"]] = _execute_case(
-                    module,
-                    qualname,
-                    case.get("args", []),
-                    case.get("kwargs", {}),
-                    case.get("init_kwargs", {}),
-                    use_wall,
-                    loop=loop,
-                )
+            for target in raw_targets:
+                module_relpath = target["module_relpath"]
+                qualname = target["qualname"]
+                cases = target.get("cases", [])
+
+                if module_relpath not in module_cache:
+                    if use_wall:
+                        _WALL_ACTIVE = True
+                    try:
+                        mod = _load_target_module(root_dir, module_relpath)
+                        module_cache[module_relpath] = ("ok", mod)
+                    except SandboxViolationError as exc:
+                        module_cache[module_relpath] = ("sandbox_blocked", exc)
+                    except BaseException as exc:  # noqa: BLE001
+                        if isinstance(exc, KeyboardInterrupt):
+                            raise
+                        module_cache[module_relpath] = ("worker_error", exc)
+                    finally:
+                        _WALL_ACTIVE = False
+
+                mod_status, mod_val = module_cache[module_relpath]
+                if mod_status == "sandbox_blocked":
+                    exc = mod_val
+                    for c in cases:
+                        outcomes[c["case_id"]] = {
+                            "status": "sandbox_blocked",
+                            "return_repr": None,
+                            "return_type": None,
+                            "return_json": None,
+                            "exception_type": type(exc).__qualname__,
+                            "exception_message": f"Import-time violation: {exc}",
+                            "post_args_repr": {},
+                            "duration_ms": 0.0,
+                        }
+                    continue
+                if mod_status == "worker_error":
+                    exc = mod_val
+                    for c in cases:
+                        outcomes[c["case_id"]] = {
+                            "status": "worker_error",
+                            "return_repr": None,
+                            "return_type": None,
+                            "return_json": None,
+                            "exception_type": type(exc).__qualname__,
+                            "exception_message": f"{type(exc).__qualname__}: {exc}",
+                            "post_args_repr": {},
+                            "duration_ms": 0.0,
+                        }
+                    continue
+
+                module = mod_val
+                for case in cases:
+                    outcomes[case["case_id"]] = _execute_case(
+                        module,
+                        qualname,
+                        case.get("args", []),
+                        case.get("kwargs", {}),
+                        case.get("init_kwargs", {}),
+                        use_wall,
+                        loop=loop,
+                    )
         finally:
+            _WALL_ACTIVE = False
             loop.close()
 
         sys.stdout.write(json.dumps({"ok": True, "outcomes": outcomes}, ensure_ascii=False))
