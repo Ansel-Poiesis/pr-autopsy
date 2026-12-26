@@ -2,6 +2,35 @@
 
 All notable changes to **PR-Autopsy** are documented in this file.
 
+## [3.0.0] - 2026-12-26
+
+### Added
+- **Pillar A — Cross-File Semantic Call Graph, 2-Hop Blast Radius & `PA011` (`pr_autopsy/call_graph.py`)**:
+  - Zero-build import-aware reverse call graph across Python, TypeScript/JavaScript, and Go with 2-hop reverse BFS, entrypoint escalation (`HTTP`, `CLI`, `MCP`, `main`), linked test discovery, caller literal/dict-key seed harvesting, and SHA-1 SQLite incremental summary caching.
+  - New rule **`PA011` (`CrossFileContractBreak`)**: fuses static signature checks with dynamic return/exception drifts to flag **untouched cross-file callers** broken by a PR (with native SARIF 2.1.0 locations pointing directly to the impacted caller `file:line`).
+  - Expanded **Go Tree-sitter AST engine** (`pr_autopsy/go_detector.py`) to **8 rules** (`PA001`–`PA004`, `PA006`, `PA008`–`PA010`), adding `defer recover()` panic swallowing, custom `*Err` variables, loop `continue` error drops, table-driven & `t.Run` test shrinkage, `v, ok := m[k]` comma-ok degradation, `s == nil` vs `len(s) == 0` conflation, `gomock`/`testify/mock` & package-var stubbing, and `context.Canceled`/`context.Background()`/timeout hygiene.
+- **Pillar B — Ghost Test Transplant & RubFake Intent Classifier (`pr_autopsy/ghost_runner.py`, `pr_autopsy/catch_classifier.py`)**:
+  - Deterministic **`tests@before x code@after`** execution across Python (`pytest`/`unittest` with PEP 578 write/network/subprocess blocking), TS/JS (`node --test` with `--permission` + network preload), and Go (`GOPROXY=off go test -json` with graceful capability skipping).
+  - Strict judge emitting only `PASS(before@before) -> FAIL/ERROR/TIMEOUT(ghost)` paired with function-level AST mutation attribution (`deleted`, `skipped`, `weakened`, `mocked`, `assertion_tampered`, `rewritten`).
+  - **RubFake Strong-Catch & Intent Adjudicator**: inspects PR title, commit message, and newly added positive test assertions to distinguish `STRONG_CATCH` regressions from `INTENT_ALIGNED` intentional feature changes.
+- **Pillar C — Hardened Dual-Language Sandboxes, Stage-2 Greybox & 1-Hop Auto-Cassette**:
+  - **Node.js 22/24 TS/JS Worker (`pr_autopsy/_ts_sandbox_worker.mjs`)**: stdout/console protocol isolation, P0 network/child_process audit wall across CJS & ESM (`syncBuiltinESMExports`), synchronous `registerHooks({ resolve, load })` for extensionless imports, `.js`→`.ts` remapping, `tsconfig.json` `paths` / `package.json` `#imports`, `?raw` & `with { type: "text" }` assets, `.json` imports, auditable third-party Proxy stubs (`StubDependencyError`), `node:inspector` line coverage, and automatic Node 20/22/24 CLI flag negotiation (`--permission` vs `--experimental-permission`, `--experimental-strip-types`).
+  - **Python Sandbox v3**: scoped `executed_lines` diff-reachability telemetry, `pre/post_self_state` diffing (`state_mutation_diff`), real `cls.__module__` resolution for cross-module imports, 1-Hop `CassetteProxy` + `seed_recorder.py` boundary carving (`effect_call_dropped`, `effect_call_amplified`, `effect_args_diverged`), Stage-2 Korel branch-distance micro-greybox guard piercing, same-batch 2× flake guard, and structured counterexample shrinking with `causal_params` attribution.
+  - **Shared Secret & Host-Path Redaction (`pr_autopsy/redaction.py`)**: zero-dependency scrubbing of credentials and host paths across sandbox outcomes, ghost tracebacks, HTML, JSON, SARIF 2.1.0, PR Comments, GitHub Annotations, and exported regression tests.
+- **Pillar D — Behavior Diff Card v3.0 & 4-Channel Isomorphic Exports (`pr_autopsy/reporter_v3.py`, `pr_autopsy/test_generator.py`)**:
+  - Offline single-file interactive workbench (`< 120 KB`, zero external network requests): sticky symbol rail, Cover-Up pairing banner (deduplicated across `PA002` + `GHOST_TEST_FAILURE`), interactive 2-hop SVG Blast Radius flow with hover dimming, honest diff-coverage separation (`Unreached` separated from `Verified Clean`), 3-state triage (`Confirm Blocker` / `Mark Intentional` / `Need Explanation`) with 50-step Undo (`Ctrl+Z`), inline exemption generator, live gate projection, and 4-mode export modal (GitHub Review Markdown, Agent Fix Prompt, scoped `.py` & `.mjs` suites).
+  - **4-Channel Test Generator Isomorphism**: CLI `--tests-out`, HTML download, card `Copy test`, Agent Fix Prompt, and Sticky PR Comment share `render_python_regression_case`, emitting valid class instantiation, cross-module imports, and 1-Hop `MagicMock` assertions.
+- **CLI, Action & MCP v3**:
+  - Added `--version` / `-V` and `inspect` options `--ghost-tests`, `--budget-seconds`, `--pr-title`, `--commit-msg` (plus matching inputs in `action.yml`).
+  - Additive v3 MCP payload fields (`strong_catches`, `ghost_test_failures`, `untouched_callers_broken`, `unreached_diff_lines`, `sandbox_telemetry`) alongside 100% preserved v2 keys.
+  - Expanded reproducible benchmark suite to **38 scenarios** (18 TPR + 14 Clean-Refactor FPR + 6 Gen-3 Flagship scenarios).
+
+### Fixed
+- Eliminated the `[1..19]` score black hole so un-exempted medium static findings (e.g. `PA009` `# type: ignore`) escalate cleanly to `WARN` instead of silently passing.
+- Fixed justified inline exemptions (`# pr-autopsy: allow PA001 reason="..."` and `-- <reason>` dual syntax) so valid `PA001` exemptions cleanly reconcile expected sandbox deltas without falsely forcing `BLOCK`.
+- Fixed nested `<locals>` functions double-counting `PA001` on enclosing outer functions, narrow EAFP `OverflowError` parsing false positives, TS `.catch(() => ({}))` parenthesized arrow unwrapping, missing optional params in TS caller seeds, and hidden-directory path normalization (`.claude/...`).
+- Dynamic SARIF `driver.version` bound to `pr_autopsy.__version__`.
+
 ## [2.4.0] - 2026-12-25
 
 ### Added

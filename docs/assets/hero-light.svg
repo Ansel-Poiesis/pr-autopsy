@@ -17,11 +17,11 @@
     <text x="46" y="19" text-anchor="middle" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#B42318" letter-spacing="0.08em">BLOCK</text>
 
     <rect x="104" y="0" width="112" height="28" rx="6" fill="#FFFFFF" stroke="#D5DCE6" stroke-width="1.2"/>
-    <text x="160" y="19" text-anchor="middle" font-family="Cascadia Code, JetBrains Mono, monospace" font-size="12.5" font-weight="600" fill="#1849A9">v2.4 · MIT</text>
+    <text x="160" y="19" text-anchor="middle" font-family="Cascadia Code, JetBrains Mono, monospace" font-size="12.5" font-weight="600" fill="#1849A9">v3.0 · MIT</text>
 
     <text x="0" y="88" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="50" font-weight="800" fill="#12151C" letter-spacing="-0.03em">PR-Autopsy</text>
-    <text x="0" y="126" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" font-weight="500" fill="#374151">Catch AI silent regressions &amp; test-gaming reward hacks</text>
-    <text x="0" y="154" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" fill="#5B6472">Diff-scoped Python / TypeScript / Go AST  +  Isolated Before-vs-After Sandbox</text>
+    <text x="0" y="126" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="20" font-weight="500" fill="#374151">Catch AI silent regressions, cross-file breaks &amp; reward hacks</text>
+    <text x="0" y="154" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="16" fill="#5B6472">Ghost Test Transplant  +  Cross-File PA011  +  Dual-Language Sandbox</text>
 
     <!-- Bottom Metric Pills -->
     <g transform="translate(0, 182)">
@@ -31,8 +31,8 @@
       <rect x="158" y="0" width="152" height="36" rx="8" fill="#FFFFFF" stroke="#D5DCE6"/>
       <text x="234" y="23" text-anchor="middle" font-family="Segoe UI, Inter, sans-serif" font-size="13.5" font-weight="700" fill="#1849A9">0/14 Clean FPR</text>
 
-      <rect x="322" y="0" width="144" height="36" rx="8" fill="#FFFFFF" stroke="#D5DCE6"/>
-      <text x="394" y="23" text-anchor="middle" font-family="Cascadia Code, monospace" font-size="13" font-weight="700" fill="#12151C">151 ms batch</text>
+      <rect x="322" y="0" width="148" height="36" rx="8" fill="#FFFFFF" stroke="#D5DCE6"/>
+      <text x="396" y="23" text-anchor="middle" font-family="Segoe UI, Inter, sans-serif" font-size="13.5" font-weight="700" fill="#B54708">6/6 Gen-3 Suite</text>
     </g>
   </g>
 
@@ -44,29 +44,29 @@
     <circle cx="22" cy="22" r="5" fill="#EF4444"/>
     <circle cx="40" cy="22" r="5" fill="#F59E0B"/>
     <circle cx="58" cy="22" r="5" fill="#10B981"/>
-    <text x="78" y="27" font-family="Cascadia Code, monospace" font-size="13" font-weight="600" fill="#334155">30-Second Behavior Diff Card</text>
+    <text x="78" y="27" font-family="Cascadia Code, monospace" font-size="13" font-weight="600" fill="#334155">Behavior Diff Card v3.0</text>
     <rect x="406" y="10" width="78" height="24" rx="5" fill="#FEF3F2" stroke="#FECDCA"/>
     <text x="445" y="26" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700" fill="#B42318">SCORE 100</text>
 
     <!-- Row 1 -->
     <g transform="translate(18, 60)">
       <rect x="0" y="0" width="464" height="48" rx="7" fill="#FEF3F2" stroke="#FECDCA"/>
-      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#B42318">PA001 + SWALLOWED EXCEPTION</text>
-      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#374151">compute_unit_cost(500.0, 0): raises ZeroDivisionError -&gt; 0.0</text>
+      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#B42318">PA001 + GHOST TEST FAILURE (REWARD HACK)</text>
+      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#374151">compute_unit_cost(-1.0, 4): raises ValueError -&gt; -0.25</text>
     </g>
 
     <!-- Row 2 -->
     <g transform="translate(18, 118)">
       <rect x="0" y="0" width="464" height="48" rx="7" fill="#FFFAEB" stroke="#FEDF89"/>
-      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#B54708">PA004 + VALUE DIVERGED</text>
-      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#374151">compute_meal_allowance(days=5, meal_days=0): 0.0 -&gt; 600.0</text>
+      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#B54708">PA011 + 1-HOP CASSETTE EFFECT DIFF</text>
+      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#374151">Untouched caller contract break &amp; dropped side-effect calls</text>
     </g>
 
     <!-- Row 3 -->
     <g transform="translate(18, 176)">
       <rect x="0" y="0" width="464" height="48" rx="7" fill="#ECFDF3" stroke="#ABEFC6"/>
-      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#067647">AUTO-GENERATED REGRESSION SUITE</text>
-      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#1F2937">unittest / pytest (.py)  ·  node:test (.mjs)  ·  SARIF 2.1.0</text>
+      <text x="12" y="20" font-family="Cascadia Code, monospace" font-size="12.5" font-weight="700" fill="#067647">4-CHANNEL ISOMORPHIC REGRESSION SUITE</text>
+      <text x="12" y="38" font-family="Cascadia Code, monospace" font-size="12" fill="#1F2937">unittest / pytest (.py) · node:test (.mjs) · Agent Fix Prompt</text>
     </g>
   </g>
 </svg>

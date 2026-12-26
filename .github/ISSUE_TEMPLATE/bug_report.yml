@@ -27,7 +27,7 @@ body:
     attributes:
       label: Environment
       description: OS, Python version, Node.js version (if TS/JS), and PR-Autopsy version.
-      placeholder: "Ubuntu 24.04 / Python 3.12 / Node 22 / pr-autopsy 2.4.0"
+      placeholder: "Ubuntu 24.04 / Python 3.12 / Node 22 / pr-autopsy 3.0.0"
     validations:
       required: true
   - type: textarea

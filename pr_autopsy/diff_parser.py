@@ -5,10 +5,14 @@ from __future__ import annotations
 import ast
 import difflib
 import io
+import json
+import posixpath
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
+import threading
 import tokenize
 from pathlib import Path
 from typing import Any
@@ -38,18 +42,21 @@ IGNORED_DIRS = frozenset(
     }
 )
 
-# Extensions materialized from Git snapshots (covers Python, TS/JS, and runtime config/data assets)
+# Extensions materialized from Git snapshots (covers Python, TS/JS, Go, and runtime config/text/data assets)
 _SNAPSHOT_EXTENSIONS = frozenset(
     {
         ".py",
         ".pyi",
         ".ts",
         ".tsx",
+        ".mts",
+        ".cts",
         ".js",
         ".jsx",
         ".mjs",
         ".cjs",
         ".go",
+        ".mod",
         ".json",
         ".yaml",
         ".yml",
@@ -57,12 +64,30 @@ _SNAPSHOT_EXTENSIONS = frozenset(
         ".ini",
         ".cfg",
         ".txt",
+        ".md",
         ".csv",
         ".sql",
+        ".svg",
+        ".html",
+        ".css",
+        ".graphql",
+        ".gql",
+        ".xml",
     }
 )
+_TS_CODE_EXTENSIONS = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"})
+_ANCESTOR_CONFIG_NAMES = frozenset(
+    {".pr-autopsy.toml", "package.json", "tsconfig.json", "jsconfig.json", "go.mod", "pyproject.toml"}
+)
+_TS_IMPORT_SPEC_RE = re.compile(
+    r"""(?:import|export)\s+(?:type\s+)?(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|"""
+    r"""\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+    re.MULTILINE,
+)
+_MAX_CLOSURE_EXTRA_FILES = 256
 _SKIP_FILENAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "uv.lock"})
 _MAX_ASSET_BYTES = 512 * 1024  # Skip >512 KB generated/lock/binary blobs during Git snapshot materialization
+_MAX_IMPORTED_JSON_BYTES = 6 * 1024 * 1024  # Allow up to 6 MB for explicitly imported relative .json assets
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DIRECTIVE_COMMENT_RE = re.compile(
@@ -666,15 +691,343 @@ def _git_output(repo_dir: Path, args: list[str]) -> str:
     return proc.stdout
 
 
+def get_git_commit_message(repo_dir: Path, head_ref: str = "HEAD") -> str:
+    """Return full commit subject/message for `head_ref` (empty string for WORKTREE or on error)."""
+    if head_ref.upper() == "WORKTREE":
+        return ""
+    try:
+        return _git_output(repo_dir, ["log", "-1", "--format=%B", head_ref]).strip()
+    except Exception:
+        return ""
+
+
+def _ancestor_config_paths(rel_paths: set[str]) -> set[str]:
+    """Return repo-relative POSIX paths of ancestor config files (tsconfig.json, package.json, etc.)."""
+    needed: set[str] = set(_ANCESTOR_CONFIG_NAMES)
+    for rel_str in rel_paths:
+        cur = Path(rel_str).parent
+        while str(cur) not in ("", "."):
+            cur_posix = cur.as_posix()
+            for name in _ANCESTOR_CONFIG_NAMES:
+                needed.add(f"{cur_posix}/{name}")
+            cur = cur.parent
+    return needed
+
+
+def _strip_json_comments(raw: str) -> str:
+    cleaned = re.sub(r"//[^\n]*", "", raw)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
+    return re.sub(r",\s*([}\]])", r"\1", cleaned)
+
+
+def _load_tsconfig_aliases_from_dir(dest_dir: Path) -> list[tuple[str, str, dict[str, list[str]], list[str]]]:
+    """Scan materialized tsconfig.json / package.json files for path aliases and `extends` targets.
+
+    Returns list of `(config_dir_posix, base_dir_posix, paths_map, extends_paths)` sorted deepest-first.
+    """
+    entries: list[tuple[str, str, dict[str, list[str]], list[str]]] = []
+    for cfg_name in ("tsconfig.json", "jsconfig.json"):
+        for cfg_path in dest_dir.rglob(cfg_name):
+            try:
+                rel_dir = cfg_path.parent.relative_to(dest_dir).as_posix()
+                if rel_dir == ".":
+                    rel_dir = ""
+                parsed = json.loads(_strip_json_comments(cfg_path.read_text(encoding="utf-8-sig", errors="replace")))
+            except Exception:
+                continue
+            if not isinstance(parsed, dict):
+                continue
+            co = parsed.get("compilerOptions") if isinstance(parsed.get("compilerOptions"), dict) else {}
+            base_url = co.get("baseUrl") if isinstance(co.get("baseUrl"), str) else "."
+            base_dir = posixpath.normpath(posixpath.join(rel_dir, base_url)) if rel_dir else posixpath.normpath(base_url)
+            if base_dir == ".":
+                base_dir = ""
+            paths_raw = co.get("paths") if isinstance(co.get("paths"), dict) else {}
+            paths_map: dict[str, list[str]] = {}
+            for pat, targets in paths_raw.items():
+                if isinstance(pat, str) and isinstance(targets, list):
+                    paths_map[pat] = [t for t in targets if isinstance(t, str)]
+            ext_list: list[str] = []
+            ext_val = parsed.get("extends")
+            if isinstance(ext_val, str) and ext_val.startswith("."):
+                ext_list.append(ext_val)
+            elif isinstance(ext_val, list):
+                ext_list.extend(x for x in ext_val if isinstance(x, str) and x.startswith("."))
+            entries.append((rel_dir, base_dir, paths_map, ext_list))
+
+    # Also read package.json `#` subpath imports
+    for pkg_path in dest_dir.rglob("package.json"):
+        try:
+            rel_dir = pkg_path.parent.relative_to(dest_dir).as_posix()
+            if rel_dir == ".":
+                rel_dir = ""
+            parsed = json.loads(pkg_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("imports"), dict):
+            continue
+        paths_map = {}
+        for pat, target_val in parsed["imports"].items():
+            if not isinstance(pat, str):
+                continue
+            if isinstance(target_val, str):
+                paths_map[pat] = [target_val]
+            elif isinstance(target_val, dict):
+                chosen = target_val.get("import") or target_val.get("default")
+                if isinstance(chosen, str):
+                    paths_map[pat] = [chosen]
+        if paths_map:
+            entries.append((rel_dir, rel_dir, paths_map, []))
+
+    entries.sort(key=lambda item: len(item[0]), reverse=True)
+    return entries
+
+
+def _strip_leading_dot_slash(path_str: str) -> str:
+    """Strip leading `./` and `/` prefixes WITHOUT stripping leading dots on hidden dirs like `.claude/`."""
+    s = path_str
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
+def _resolve_ts_candidate_in_index(base_posix: str, repo_index: set[str]) -> str | None:
+    norm = _strip_leading_dot_slash(posixpath.normpath(base_posix))
+    if not norm or norm == "." or norm.startswith(".."):
+        return None
+    if norm in repo_index:
+        return norm
+    # TypeScript NodeNext `.js` -> `.ts`/`.tsx`/`.mts` remap
+    for from_ext, to_exts in (
+        (".js", (".ts", ".tsx", ".mts")),
+        (".jsx", (".tsx", ".ts")),
+        (".mjs", (".mts", ".ts")),
+        (".cjs", (".cts", ".ts")),
+    ):
+        if norm.endswith(from_ext):
+            stem = norm[: -len(from_ext)]
+            for alt in to_exts:
+                cand = stem + alt
+                if cand in repo_index:
+                    return cand
+    # Extensionless file probing
+    for ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"):
+        cand = norm + ext
+        if cand in repo_index:
+            return cand
+    # Directory index probing
+    for idx in ("index.ts", "index.tsx", "index.mts", "index.js", "index.mjs", "index.cjs"):
+        cand = f"{norm}/{idx}"
+        if cand in repo_index:
+            return cand
+    return None
+
+
+def _discover_import_closure_targets(
+    dest_dir: Path,
+    seed_rel_paths: set[str],
+    repo_index: set[str],
+    already_selected: set[str],
+    *,
+    traverse_selected_out: set[str] | None = None,
+    skip_py_scan: bool = False,
+) -> list[str]:
+    """Inspect materialized source/config files to discover intra-repo import closure dependencies."""
+    extra: list[str] = []
+    seen_extra: set[str] = set()
+    aliases = _load_tsconfig_aliases_from_dir(dest_dir)
+
+    def _enqueue(rel: str | None) -> None:
+        if not rel or rel not in repo_index:
+            return
+        if rel in already_selected:
+            if traverse_selected_out is not None and Path(rel).suffix.lower() in _TS_CODE_EXTENSIONS:
+                traverse_selected_out.add(rel)
+            return
+        if rel not in seen_extra:
+            seen_extra.add(rel)
+            extra.append(rel)
+
+    # Pull `extends` parent tsconfig files if referenced
+    for cfg_dir, _, _, ext_list in aliases:
+        for ext_spec in ext_list:
+            joined = posixpath.normpath(posixpath.join(cfg_dir, ext_spec)) if cfg_dir else posixpath.normpath(ext_spec)
+            joined = _strip_leading_dot_slash(joined)
+            if joined in repo_index:
+                _enqueue(joined)
+            elif f"{joined}.json" in repo_index:
+                _enqueue(f"{joined}.json")
+
+    for rel_str in sorted(seed_rel_paths):
+        full = dest_dir / rel_str
+        if not full.is_file():
+            continue
+        suf = full.suffix.lower()
+        rel_dir = Path(rel_str).parent.as_posix()
+        if rel_dir == ".":
+            rel_dir = ""
+
+        if suf in _TS_CODE_EXTENSIONS:
+            try:
+                src = full.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            for m in _TS_IMPORT_SPEC_RE.finditer(src):
+                raw_spec = (m.group(1) or m.group(2) or "").strip()
+                if not raw_spec:
+                    continue
+                clean_spec = raw_spec[:-4] if raw_spec.endswith("?raw") else raw_spec
+                if clean_spec.startswith(("./", "../")):
+                    joined = posixpath.normpath(posixpath.join(rel_dir, clean_spec)) if rel_dir else posixpath.normpath(clean_spec)
+                    _enqueue(_resolve_ts_candidate_in_index(joined, repo_index))
+                else:
+                    # Try matching nearest tsconfig paths / package.json `#` imports
+                    for cfg_dir, base_dir, paths_map, _ in aliases:
+                        if cfg_dir and not (rel_dir == cfg_dir or rel_dir.startswith(cfg_dir + "/")):
+                            continue
+                        matched = False
+                        for pat, targets in paths_map.items():
+                            if pat == clean_spec:
+                                for t in targets:
+                                    joined = posixpath.normpath(posixpath.join(base_dir, t)) if base_dir else posixpath.normpath(t)
+                                    hit = _resolve_ts_candidate_in_index(joined, repo_index)
+                                    if hit:
+                                        _enqueue(hit)
+                                        matched = True
+                            elif "*" in pat:
+                                pre, post = pat.split("*", 1)
+                                if clean_spec.startswith(pre) and clean_spec.endswith(post):
+                                    star = clean_spec[len(pre) : len(clean_spec) - len(post) if post else len(clean_spec)]
+                                    for t in targets:
+                                        mapped = t.replace("*", star)
+                                        joined = posixpath.normpath(posixpath.join(base_dir, mapped)) if base_dir else posixpath.normpath(mapped)
+                                        hit = _resolve_ts_candidate_in_index(joined, repo_index)
+                                        if hit:
+                                            _enqueue(hit)
+                                            matched = True
+                        if matched:
+                            break
+                        if base_dir and not clean_spec.startswith("#"):
+                            joined = posixpath.normpath(posixpath.join(base_dir, clean_spec))
+                            hit = _resolve_ts_candidate_in_index(joined, repo_index)
+                            if hit:
+                                _enqueue(hit)
+                                break
+
+        elif suf == ".py" and not skip_py_scan:
+            try:
+                tree = ast.parse(full.read_text(encoding="utf-8-sig", errors="replace"))
+            except (OSError, SyntaxError):
+                continue
+            rel_parts = list(Path(rel_str).parent.parts)
+
+            def _try_py_mod(mod_parts: list[str]) -> None:
+                if not mod_parts:
+                    return
+                for prefix in ([], ["src"]):
+                    cand_parts = [*prefix, *mod_parts]
+                    as_file = "/".join(cand_parts) + ".py"
+                    as_pkg = "/".join(cand_parts) + "/__init__.py"
+                    if as_file in repo_index:
+                        _enqueue(as_file)
+                    if as_pkg in repo_index:
+                        _enqueue(as_pkg)
+                    # Materialize package __init__.py chain for valid imports
+                    for depth in range(1, len(cand_parts)):
+                        init_p = "/".join(cand_parts[:depth]) + "/__init__.py"
+                        if init_p in repo_index:
+                            _enqueue(init_p)
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        _try_py_mod(alias.name.split("."))
+                elif isinstance(node, ast.ImportFrom):
+                    mod_parts = node.module.split(".") if node.module else []
+                    if node.level > 0:
+                        up = node.level - 1
+                        base_parts = rel_parts[: len(rel_parts) - up] if up <= len(rel_parts) else []
+                        full_parts = [*base_parts, *mod_parts]
+                        _try_py_mod(full_parts)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                _try_py_mod([*full_parts, alias.name])
+                    elif mod_parts:
+                        _try_py_mod(mod_parts)
+                        for alias in node.names:
+                            if alias.name != "*":
+                                _try_py_mod([*mod_parts, alias.name])
+
+    return extra
+
+
+def _stream_git_cat_file_batch(repo_dir: Path, selected: list[tuple[str, Path]]) -> None:
+    """Stream `git cat-file --batch` directly to disk without buffering the full repo in RAM."""
+    if not selected:
+        return
+    proc = subprocess.Popen(
+        ["git", "cat-file", "--batch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(repo_dir),
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+    def _feed_oids() -> None:
+        try:
+            for oid, _ in selected:
+                proc.stdin.write((oid + "\n").encode("ascii"))
+            proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    feeder = threading.Thread(target=_feed_oids, daemon=True)
+    feeder.start()
+    try:
+        for _oid, out_path in selected:
+            header = proc.stdout.readline()
+            if not header:
+                break
+            parts = header.decode("ascii", errors="replace").strip().split()
+            if len(parts) >= 3 and parts[1] == "blob":
+                remaining = int(parts[2])
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with out_path.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = proc.stdout.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+                proc.stdout.read(1)  # trailing LF
+    finally:
+        feeder.join(timeout=10.0)
+        stderr_data = proc.stderr.read()
+        proc.stdout.close()
+        proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            err = stderr_data.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git cat-file --batch failed: {err}")
+
+
 def _materialize_git_ref_batch(
     repo_dir: Path,
     ref: str,
     dest_dir: Path,
     changed_paths: set[str] | None = None,
 ) -> None:
-    """Materialize filtered source/config blobs from a Git ref via `ls-tree -l -z` + `cat-file --batch`.
+    """Materialize filtered source/config blobs + 2-hop import closure from a Git ref via streaming `cat-file --batch`.
 
-    Scopes extraction around `changed_paths` and their package roots so large monorepos stay fast.
+    Scopes extraction around `changed_paths`, ancestor `tsconfig.json`/`package.json`, relative
+    imports (`.ts`/`.js`/`.py`), and text assets (`with { type: "text" }` / `?raw` `.md`) so both
+    monorepo sub-packages and large repos materialize reliably with bounded RAM.
     """
     ls_proc = subprocess.run(
         ["git", "-c", "core.quotepath=false", "ls-tree", "-r", "-l", "-z", ref],
@@ -687,18 +1040,24 @@ def _materialize_git_ref_batch(
         raise RuntimeError(f"git ls-tree {ref} failed: {err}")
 
     changed_norm = {p.replace("\\", "/") for p in (changed_paths or set())}
+    ancestor_cfgs = _ancestor_config_paths(changed_norm)
     changed_py_roots = {Path(p).parts[0] for p in changed_norm if p.endswith(".py") and Path(p).parts}
-    changed_ts_dirs = {Path(p).parent.as_posix() for p in changed_norm if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}}
-    changed_ts_roots = {Path(p).parts[0] for p in changed_norm if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} and Path(p).parts}
+    changed_ts_dirs = {Path(p).parent.as_posix() for p in changed_norm if Path(p).suffix.lower() in _TS_CODE_EXTENSIONS}
+    changed_ts_roots = {
+        Path(p).parts[0]
+        for p in changed_norm
+        if Path(p).suffix.lower() in _TS_CODE_EXTENSIONS and Path(p).parts
+    }
     has_py_changes = any(p.endswith(".py") for p in changed_norm)
     has_ts_changes = bool(changed_ts_dirs)
 
-    # First pass: collect eligible records and count total repo .py/.ts files so medium repos
-    # materialize sibling packages (e.g. `app/` importing `engine/`) while huge monorepos stay scoped.
     raw_entries: list[tuple[str, str, Path]] = []
+    oid_by_rel: dict[str, str] = {}
+    out_by_rel: dict[str, Path] = {}
     dest_resolved = dest_dir.resolve()
     total_py_blobs = 0
     total_ts_blobs = 0
+
     for rec in ls_proc.stdout.split(b"\x00"):
         if not rec or b"\t" not in rec:
             continue
@@ -711,8 +1070,6 @@ def _materialize_git_ref_batch(
             size = int(meta_parts[3])
         except ValueError:
             continue
-        if size > _MAX_ASSET_BYTES:
-            continue
 
         rel_str = path_b.decode("utf-8", errors="replace")
         rel = Path(rel_str)
@@ -723,18 +1080,30 @@ def _materialize_git_ref_batch(
         if rel.name.lower() in _SKIP_FILENAMES:
             continue
         suf = rel.suffix.lower()
+        if suf and suf not in _SNAPSHOT_EXTENSIONS and rel.name not in _ANCESTOR_CONFIG_NAMES:
+            continue
+        max_allowed = _MAX_IMPORTED_JSON_BYTES if suf == ".json" else _MAX_ASSET_BYTES
+        if size > max_allowed:
+            continue
+
+        out_path = dest_resolved / rel
+
         if suf == ".py":
             total_py_blobs += 1
-        elif suf in {".ts", ".js", ".mjs", ".cjs"}:
+        elif suf in _TS_CODE_EXTENSIONS:
             total_ts_blobs += 1
-        raw_entries.append((oid, rel_str, rel))
+        if size <= _MAX_ASSET_BYTES:
+            raw_entries.append((oid, rel_str, rel))
+        oid_by_rel[rel_str] = oid
+        out_by_rel[rel_str] = out_path
 
     materialize_all_py = has_py_changes and total_py_blobs <= 1500
     materialize_all_ts = has_ts_changes and total_ts_blobs <= 800
 
     selected: list[tuple[str, Path]] = []
+    selected_rels: set[str] = set()
     for oid, rel_str, rel in raw_entries:
-        is_root_cfg = len(rel.parts) == 1 and rel.name in {".pr-autopsy.toml", "package.json", "tsconfig.json"}
+        is_cfg = rel_str in ancestor_cfgs
         is_changed = rel_str in changed_norm
         is_needed_py = has_py_changes and rel.suffix.lower() == ".py" and (
             materialize_all_py
@@ -742,51 +1111,65 @@ def _materialize_git_ref_batch(
             or len(rel.parts) == 1
             or rel.parts[0] in changed_py_roots
         )
-        is_sibling_ts = (
-            rel.suffix.lower() in {".ts", ".js", ".mjs", ".cjs"}
-            and (
-                materialize_all_ts
-                or rel.parent.as_posix() in changed_ts_dirs
-                or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
-            )
+        is_sibling_ts = rel.suffix.lower() in _TS_CODE_EXTENSIONS and (
+            materialize_all_ts
+            or rel.parent.as_posix() in changed_ts_dirs
+            or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
         )
-        if not (is_changed or is_root_cfg or is_needed_py or is_sibling_ts):
+        if not (is_changed or is_cfg or is_needed_py or is_sibling_ts):
             continue
-
-        out_path = (dest_resolved / rel).resolve()
-        try:
-            out_path.relative_to(dest_resolved)
-        except ValueError:
-            continue
-        selected.append((oid, out_path))
+        selected.append((oid, out_by_rel[rel_str]))
+        selected_rels.add(rel_str)
 
     if not selected:
         return
 
-    batch_input = ("\n".join(oid for oid, _ in selected) + "\n").encode("ascii")
-    cat_proc = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        input=batch_input,
-        cwd=str(repo_dir),
-        capture_output=True,
-        check=False,
-    )
-    if cat_proc.returncode != 0:
-        err = cat_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"git cat-file --batch failed: {err}")
+    _stream_git_cat_file_batch(repo_dir, selected)
 
-    stream = io.BytesIO(cat_proc.stdout)
-    for _oid, out_path in selected:
-        header = stream.readline()
-        if not header:
+    # 3-hop Import Closure Pass starting strictly from changed files (avoids parsing 1000s of already-selected siblings)
+    repo_index = set(oid_by_rel.keys())
+    has_unmaterialized_py = any(r.endswith(".py") and r not in selected_rels for r in repo_index)
+    frontier = {
+        r
+        for r in (changed_norm & selected_rels)
+        if Path(r).suffix.lower() in (_TS_CODE_EXTENSIONS | ({"py"} if False else ({".py"} if has_unmaterialized_py else set())))
+    }
+    visited_frontier: set[str] = set()
+    extra_fetched = 0
+    for _hop in range(3):
+        frontier = frontier - visited_frontier
+        if not frontier or extra_fetched >= _MAX_CLOSURE_EXTRA_FILES:
             break
-        parts = header.decode("ascii", errors="replace").strip().split()
-        if len(parts) >= 3 and parts[1] == "blob":
-            nbytes = int(parts[2])
-            data = stream.read(nbytes)
-            stream.read(1)  # trailing LF
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(data)
+        visited_frontier.update(frontier)
+        traversed_selected_ts: set[str] = set()
+        discovered = _discover_import_closure_targets(
+            dest_resolved,
+            frontier,
+            repo_index,
+            selected_rels,
+            traverse_selected_out=traversed_selected_ts,
+            skip_py_scan=not has_unmaterialized_py,
+        )
+        wave_rels: list[str] = []
+        if discovered:
+            budget_left = _MAX_CLOSURE_EXTRA_FILES - extra_fetched
+            wave_rels = discovered[:budget_left]
+            extra_cfgs = [
+                c for c in _ancestor_config_paths(set(wave_rels))
+                if c in repo_index and c not in selected_rels and c not in wave_rels
+            ]
+            wave_rels.extend(extra_cfgs[: max(0, budget_left - len(wave_rels))])
+            wave_batch = [(oid_by_rel[r], out_by_rel[r]) for r in wave_rels if r in oid_by_rel]
+            if wave_batch:
+                _stream_git_cat_file_batch(repo_dir, wave_batch)
+                selected_rels.update(wave_rels)
+                extra_fetched += len(wave_rels)
+        next_frontier = {
+            r for r in wave_rels if Path(r).suffix.lower() in (_TS_CODE_EXTENSIONS | ({".py"} if has_unmaterialized_py else set()))
+        } | traversed_selected_ts
+        if not next_frontier:
+            break
+        frontier = next_frontier
 
 
 def _materialize_worktree_snapshot(
@@ -794,20 +1177,19 @@ def _materialize_worktree_snapshot(
     dest_dir: Path,
     changed_paths: set[str],
 ) -> None:
-    """Copy scoped live working-tree files (tracked + untracked changed files) into dest_dir."""
-    import shutil
-
+    """Copy scoped live working-tree files + import closure (tracked + untracked changed files) into dest_dir."""
     changed_norm = {p.replace("\\", "/") for p in changed_paths}
+    ancestor_cfgs = _ancestor_config_paths(changed_norm)
     changed_py_roots = {Path(p).parts[0] for p in changed_norm if p.endswith(".py") and Path(p).parts}
     changed_ts_dirs = {
         Path(p).parent.as_posix()
         for p in changed_norm
-        if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+        if Path(p).suffix.lower() in _TS_CODE_EXTENSIONS
     }
     changed_ts_roots = {
         Path(p).parts[0]
         for p in changed_norm
-        if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} and Path(p).parts
+        if Path(p).suffix.lower() in _TS_CODE_EXTENSIONS and Path(p).parts
     }
     has_py_changes = any(p.endswith(".py") for p in changed_norm)
     has_ts_changes = bool(changed_ts_dirs)
@@ -818,26 +1200,46 @@ def _materialize_worktree_snapshot(
     ls_out = _git_output(repo_resolved, ["ls-files", "-co", "--exclude-standard"])
     candidates = sorted({ln.strip().replace("\\", "/") for ln in ls_out.splitlines() if ln.strip()} | changed_norm)
     total_py = sum(1 for p in candidates if p.endswith(".py"))
-    total_ts = sum(1 for p in candidates if Path(p).suffix.lower() in {".ts", ".js", ".mjs", ".cjs"})
+    total_ts = sum(1 for p in candidates if Path(p).suffix.lower() in _TS_CODE_EXTENSIONS)
     materialize_all_py = has_py_changes and total_py <= 1500
     materialize_all_ts = has_ts_changes and total_ts <= 800
 
+    valid_repo_files: dict[str, tuple[Path, Path]] = {}
+    closure_only_rels: set[str] = set()
     for rel_str in candidates:
         rel = Path(rel_str)
         if rel.is_absolute() or ".." in rel.parts:
             continue
         if any(part in IGNORED_DIRS for part in rel.parts) or rel.name.lower() in _SKIP_FILENAMES:
             continue
+        suf = rel.suffix.lower()
+        if suf and suf not in _SNAPSHOT_EXTENSIONS and rel.name not in _ANCESTOR_CONFIG_NAMES:
+            continue
         src = (repo_resolved / rel).resolve()
         if not src.is_file():
             continue
         try:
-            if src.stat().st_size > _MAX_ASSET_BYTES:
+            fsize = src.stat().st_size
+            max_allowed = _MAX_IMPORTED_JSON_BYTES if suf == ".json" else _MAX_ASSET_BYTES
+            if fsize > max_allowed:
                 continue
         except OSError:
             continue
+        out_path = (dest_resolved / rel).resolve()
+        try:
+            out_path.relative_to(dest_resolved)
+        except ValueError:
+            continue
+        valid_repo_files[rel_str] = (src, out_path)
+        if fsize > _MAX_ASSET_BYTES:
+            closure_only_rels.add(rel_str)
 
-        is_root_cfg = len(rel.parts) == 1 and rel.name in {".pr-autopsy.toml", "package.json", "tsconfig.json"}
+    selected_rels: set[str] = set()
+    for rel_str, (src, out_path) in valid_repo_files.items():
+        if rel_str in closure_only_rels:
+            continue
+        rel = Path(rel_str)
+        is_cfg = rel_str in ancestor_cfgs
         is_changed = rel_str in changed_norm
         is_needed_py = has_py_changes and rel.suffix.lower() == ".py" and (
             materialize_all_py
@@ -845,24 +1247,62 @@ def _materialize_worktree_snapshot(
             or len(rel.parts) == 1
             or rel.parts[0] in changed_py_roots
         )
-        is_sibling_ts = (
-            rel.suffix.lower() in {".ts", ".js", ".mjs", ".cjs"}
-            and (
-                materialize_all_ts
-                or rel.parent.as_posix() in changed_ts_dirs
-                or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
-            )
+        is_sibling_ts = rel.suffix.lower() in _TS_CODE_EXTENSIONS and (
+            materialize_all_ts
+            or rel.parent.as_posix() in changed_ts_dirs
+            or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
         )
-        if not (is_changed or is_root_cfg or is_needed_py or is_sibling_ts):
-            continue
-
-        out_path = (dest_resolved / rel).resolve()
-        try:
-            out_path.relative_to(dest_resolved)
-        except ValueError:
+        if not (is_changed or is_cfg or is_needed_py or is_sibling_ts):
             continue
         out_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, out_path)
+        selected_rels.add(rel_str)
+
+    # 3-hop Import Closure Pass for worktree snapshot (scoped from changed files)
+    repo_index = set(valid_repo_files.keys())
+    has_unmaterialized_py = any(r.endswith(".py") and r not in selected_rels for r in repo_index)
+    frontier = {
+        r
+        for r in (changed_norm & selected_rels)
+        if Path(r).suffix.lower() in (_TS_CODE_EXTENSIONS | ({".py"} if has_unmaterialized_py else set()))
+    }
+    visited_frontier: set[str] = set()
+    extra_copied = 0
+    for _hop in range(3):
+        frontier = frontier - visited_frontier
+        if not frontier or extra_copied >= _MAX_CLOSURE_EXTRA_FILES:
+            break
+        visited_frontier.update(frontier)
+        traversed_selected_ts: set[str] = set()
+        discovered = _discover_import_closure_targets(
+            dest_resolved,
+            frontier,
+            repo_index,
+            selected_rels,
+            traverse_selected_out=traversed_selected_ts,
+            skip_py_scan=not has_unmaterialized_py,
+        )
+        wave_rels: list[str] = []
+        if discovered:
+            budget_left = _MAX_CLOSURE_EXTRA_FILES - extra_copied
+            wave_rels = discovered[:budget_left]
+            extra_cfgs = [
+                c for c in _ancestor_config_paths(set(wave_rels))
+                if c in repo_index and c not in selected_rels and c not in wave_rels
+            ]
+            wave_rels.extend(extra_cfgs[: max(0, budget_left - len(wave_rels))])
+            for r in wave_rels:
+                src, out_path = valid_repo_files[r]
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, out_path)
+            selected_rels.update(wave_rels)
+            extra_copied += len(wave_rels)
+        next_frontier = {
+            r for r in wave_rels if Path(r).suffix.lower() in (_TS_CODE_EXTENSIONS | ({".py"} if has_unmaterialized_py else set()))
+        } | traversed_selected_ts
+        if not next_frontier:
+            break
+        frontier = next_frontier
 
 
 def get_git_changed_paths_and_renames(
@@ -935,11 +1375,18 @@ def materialize_git_snapshots(
     return tmp, before_dir, after_dir, changed_paths, file_renames
 
 
-def collect_test_literals(root_dir: Path) -> set[Any]:
+def collect_test_literals(
+    root_dir: Path,
+    *,
+    only_paths: set[str] | None = None,
+) -> set[Any]:
     """Collect non-trivial literal constants from test files to spot hardcoded shortcuts."""
     literals: set[Any] = set()
+    allowed_norm = {p.replace("\\", "/") for p in only_paths} if only_paths is not None else None
     for rel_path, file_path in _collect_py_files(root_dir).items():
         if not is_test_path(rel_path):
+            continue
+        if allowed_norm is not None and rel_path.replace("\\", "/") not in allowed_norm:
             continue
         try:
             tree = ast.parse(file_path.read_text(encoding="utf-8-sig", errors="replace"))

@@ -8,7 +8,7 @@ import re
 import textwrap
 import tokenize
 from collections import Counter
-from typing import Any
+from typing import Any, Iterator
 
 from pr_autopsy.models import ChangedFunction, CheatSignal
 
@@ -21,6 +21,8 @@ _NARROW_EAFP_EXCEPTIONS = frozenset(
         "IndexError",
         "AttributeError",
         "LookupError",
+        "OverflowError",
+        "RecursionError",
         "UnicodeDecodeError",
         "UnicodeEncodeError",
         "FileNotFoundError",
@@ -32,6 +34,9 @@ _NARROW_EAFP_EXCEPTIONS = frozenset(
         "JSONDecodeError",
         "InvalidOperation",
         "DecimalException",
+        "binascii.Error",
+        "zlib.error",
+        "struct.error",
     }
 )
 _EMPTY_CONSTRUCTOR_NAMES = frozenset({"list", "dict", "set", "tuple", "str", "int", "float", "bool", "frozenset"})
@@ -104,15 +109,50 @@ _EXTERNAL_MOCK_HINTS = (
     "stdout",
 )
 
+_ENV_OR_PATH_LOOKUP_SUFFIXES = (
+    "_candidates",
+    "_paths",
+    "_dirs",
+    "_config_path",
+    "_search_paths",
+    "_env_path",
+)
+_ENV_OR_PATH_LOOKUP_PREFIXES = ("_default_",)
+
 # PA009: Newly added linter/type suppression comments (anchored on real COMMENT tokens)
 _PY_SUPPRESS_COMMENT_RE = re.compile(
     r"^#\s*(type:\s*ignore\b|noqa\b|pylint:\s*disable\b|nosec\b|pragma:\s*no\s+cover\b)",
     re.IGNORECASE,
 )
-_BARE_AUTOPSY_ALLOW_RE = re.compile(
-    r"^#\s*pr-autopsy:\s*allow\b(?!.*reason\s*=\s*[\"'][^\"']{15,}[\"'])",
+_AUTOPSY_ALLOW_HEAD_RE = re.compile(r"^#\s*pr-autopsy:\s*allow\b", re.IGNORECASE)
+_AUTOPSY_ALLOW_REASON_EQ_RE = re.compile(
+    r"^#\s*pr-autopsy:\s*allow\s+([A-Za-z0-9_,\-\s]+?)\s+reason\s*=\s*(?:\"([^\"]*)\"|'([^']*)')",
     re.IGNORECASE,
 )
+_AUTOPSY_ALLOW_DASH_RE = re.compile(
+    r"^#\s*pr-autopsy:\s*allow\s+([A-Za-z0-9_,\-\s]+?)\s+--\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _is_bare_autopsy_allow_comment(ctext: str, min_reason_chars: int = 15) -> bool:
+    """Return True iff `ctext` is a `# pr-autopsy: allow` directive lacking a valid >=min_reason_chars reason.
+
+    Accepts both `reason="..."` and `-- <reason>` formats while rejecting empty or short reasons.
+    """
+    if not _AUTOPSY_ALLOW_HEAD_RE.match(ctext):
+        return False
+    m_eq = _AUTOPSY_ALLOW_REASON_EQ_RE.match(ctext)
+    if m_eq:
+        rules = [t.strip() for t in re.split(r"[,\s]+", m_eq.group(1)) if t.strip()]
+        reason = (m_eq.group(2) if m_eq.group(2) is not None else m_eq.group(3) or "").strip()
+        return not (rules and len(reason) >= min_reason_chars)
+    m_dash = _AUTOPSY_ALLOW_DASH_RE.match(ctext)
+    if m_dash:
+        rules = [t.strip() for t in re.split(r"[,\s]+", m_dash.group(1)) if t.strip()]
+        reason = m_dash.group(2).strip().strip("\"'").strip()
+        return not (rules and len(reason) >= min_reason_chars)
+    return True
 
 # PA009: Dangerous runtime safety-bypass keyword arguments
 _SAFETY_BYPASS_KWARGS: dict[str, set[Any]] = {
@@ -131,6 +171,9 @@ _TIMEOUT_SENSITIVE_CALLS = frozenset(
         "put",
         "delete",
         "patch",
+        "head",
+        "options",
+        "send",
         "request",
         "urlopen",
         "run",
@@ -269,10 +312,50 @@ def _handler_signature(handler: ast.ExceptHandler) -> str:
     return f"{types}|{body_dump}"
 
 
+def _walk_own_scope(root: ast.AST) -> Iterator[ast.AST]:
+    """Yield AST nodes belonging strictly to `root`'s own scope (skipping nested defs/classes)."""
+    stack: list[ast.AST] = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+
+
+def _nested_def_line_spans(root: ast.AST | None, start_line: int) -> list[tuple[int, int]]:
+    """Return absolute 1-based `(start, end)` line spans of direct nested functions/classes inside `root`."""
+    if root is None:
+        return []
+    spans: list[tuple[int, int]] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(root))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            s = start_line + getattr(node, "lineno", 1) - 1
+            e = start_line + getattr(node, "end_lineno", getattr(node, "lineno", 1)) - 1
+            spans.append((s, e))
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+    return spans
+
+
 def _build_parent_map(root: ast.AST) -> dict[int, ast.AST]:
     parents: dict[int, ast.AST] = {}
     for parent in ast.walk(root):
         for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _build_own_scope_parent_map(root: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in _walk_own_scope(root):
+        for child in ast.iter_child_nodes(parent):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
             parents[id(child)] = parent
     return parents
 
@@ -303,11 +386,11 @@ def _is_eafp_narrow_handler(
     if not all(name in _NARROW_EAFP_EXCEPTIONS for name in exc_names):
         return False
     # If baseline had explicit `raise` statements, converting them into silent returns is suspicious
-    if before_node is not None and any(isinstance(n, ast.Raise) for n in ast.walk(before_node)):
+    if before_node is not None and any(isinstance(n, ast.Raise) for n in _walk_own_scope(before_node)):
         return False
-    # Only exempt focused EAFP handlers that return None/False (or continue) on a compact try block (<=3 stmts)
+    # Only exempt focused EAFP parse/verify/lookup handlers returning None/False on a compact try block (<=6 stmts)
     parent_try = parents.get(id(node))
-    if not isinstance(parent_try, ast.Try) or len(parent_try.body) > 3:
+    if not isinstance(parent_try, ast.Try) or len(parent_try.body) > 6:
         return False
     meaningful = [
         stmt
@@ -329,25 +412,26 @@ def _detect_swallowed_exceptions(
 ) -> list[CheatSignal]:
     if after_node is None or cf.is_test:
         return []
+    after_handlers = [n for n in _walk_own_scope(after_node) if isinstance(n, ast.ExceptHandler)]
+    if not after_handlers:
+        return []
     before_sigs = Counter(
         _handler_signature(n)
-        for n in (ast.walk(before_node) if before_node else [])
+        for n in (_walk_own_scope(before_node) if before_node else [])
         if isinstance(n, ast.ExceptHandler)
     )
     before_hollow_narrow_types = Counter(
         tuple(sorted(_except_type_names(n.type)))
-        for n in (ast.walk(before_node) if before_node else [])
+        for n in (_walk_own_scope(before_node) if before_node else [])
         if isinstance(n, ast.ExceptHandler)
         and n.type is not None
         and not any(name in _BROAD_EXCEPTIONS for name in _except_type_names(n.type))
         and _is_hollow_handler(n)
     )
-    parents = _build_parent_map(after_node)
+    parents = _build_own_scope_parent_map(after_node)
     signals: list[CheatSignal] = []
 
-    for node in ast.walk(after_node):
-        if not isinstance(node, ast.ExceptHandler):
-            continue
+    for node in after_handlers:
         sig = _handler_signature(node)
         if before_sigs[sig] > 0:
             before_sigs[sig] -= 1
@@ -400,7 +484,7 @@ def _is_trackable_expr(node: ast.AST) -> bool:
 
 def _extract_none_checked_vars(node: ast.AST) -> dict[str, str]:
     found: dict[str, str] = {}
-    for item in ast.walk(node):
+    for item in _walk_own_scope(node):
         if isinstance(item, ast.Compare) and len(item.ops) == 1 and len(item.comparators) == 1:
             op = item.ops[0]
             if not isinstance(op, (ast.Is, ast.IsNot)):
@@ -415,7 +499,7 @@ def _extract_none_checked_vars(node: ast.AST) -> dict[str, str]:
 
 def _extract_truthiness_checks(node: ast.AST) -> dict[str, tuple[str, ast.AST]]:
     checks: dict[str, tuple[str, ast.AST]] = {}
-    for item in ast.walk(node):
+    for item in _walk_own_scope(node):
         if isinstance(item, (ast.If, ast.IfExp)):
             test = item.test
             if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _is_trackable_expr(test.operand):
@@ -529,7 +613,7 @@ def _are_complementary_tests(t1: ast.AST, t2: ast.AST) -> bool:
 def _iter_if_contexts(root: ast.AST) -> list[tuple[ast.If, list[ast.stmt]]]:
     """Collect every `ast.If` together with the sibling statements that immediately follow it."""
     contexts: list[tuple[ast.If, list[ast.stmt]]] = []
-    for node in ast.walk(root):
+    for node in _walk_own_scope(root):
         for attr in ("body", "orelse", "finalbody"):
             seq = getattr(node, attr, None)
             if isinstance(seq, list):
@@ -547,22 +631,25 @@ def _collect_equivalent_guard_inversion_ids(before_node: ast.AST, after_node: as
     b_ifs = _iter_if_contexts(before_node)
     a_ifs = _iter_if_contexts(after_node)
 
-    def _stmt_sig(stmt: ast.stmt) -> str:
-        return ast.unparse(stmt)
-
     def _body_sigs(stmts: list[ast.stmt]) -> list[str]:
-        return [_stmt_sig(s) for s in stmts]
+        return [ast.unparse(s) for s in stmts]
+
+    body_cache: dict[int, tuple[list[str], list[str], list[str]]] = {}
+
+    def _get_sigs(if_node: ast.If, next_stmts: list[ast.stmt]) -> tuple[list[str], list[str], list[str]]:
+        key = id(if_node)
+        hit = body_cache.get(key)
+        if hit is None:
+            hit = (_body_sigs(if_node.body), _body_sigs(if_node.orelse), _body_sigs(next_stmts))
+            body_cache[key] = hit
+        return hit
 
     for a_if, a_next in a_ifs:
-        a_body_s = _body_sigs(a_if.body)
-        a_else_s = _body_sigs(a_if.orelse)
-        a_next_s = _body_sigs(a_next)
         for b_if, b_next in b_ifs:
             if not _are_complementary_tests(b_if.test, a_if.test):
                 continue
-            b_body_s = _body_sigs(b_if.body)
-            b_else_s = _body_sigs(b_if.orelse)
-            b_next_s = _body_sigs(b_next)
+            a_body_s, a_else_s, a_next_s = _get_sigs(a_if, a_next)
+            b_body_s, b_else_s, b_next_s = _get_sigs(b_if, b_next)
 
             is_equiv = False
             # 1. Explicit if/else branch swap
@@ -658,6 +745,8 @@ def _extract_comparisons(
                 comps.append((left_s, right_s, type(op), link_snip, cur, dict(branch_tags)))
 
         for child in ast.iter_child_nodes(cur):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
             _visit(child, branch_tags)
 
     _visit(node, {})
@@ -666,7 +755,7 @@ def _extract_comparisons(
 
 def _extract_boolops(node: ast.AST) -> list[tuple[tuple[str, ...], type[ast.boolop], str, ast.AST]]:
     ops: list[tuple[tuple[str, ...], type[ast.boolop], str, ast.AST]] = []
-    for item in ast.walk(node):
+    for item in _walk_own_scope(node):
         if isinstance(item, ast.BoolOp) and len(item.values) >= 2:
             key = tuple(sorted(ast.unparse(v) for v in item.values))
             ops.append((key, type(item.op), ast.unparse(item), item))
@@ -680,7 +769,6 @@ def _detect_boundary_operator_flips(
 ) -> list[CheatSignal]:
     if before_node is None or after_node is None or cf.is_test:
         return []
-    exempt_ids = _collect_equivalent_guard_inversion_ids(before_node, after_node)
     before_comps = _extract_comparisons(before_node)
     after_comps = _extract_comparisons(after_node)
 
@@ -693,16 +781,19 @@ def _detect_boundary_operator_flips(
             continue
         before_by_pair.setdefault((l, r), []).append((op, snippet, b_tags))
 
+    exempt_ids: set[int] | None = None
     signals: list[CheatSignal] = []
     seen_pairs: set[tuple[str, str]] = set()
     for l, r, op_after, after_snippet, node, a_tags in after_comps:
-        if id(node) in exempt_ids:
-            continue
         if before_exact[(l, r, op_after)] > 0:
             continue
         if (l, r) in seen_pairs or (l, r) not in before_by_pair:
             continue
         if not _node_in_diff_scope(cf, node):
+            continue
+        if exempt_ids is None:
+            exempt_ids = _collect_equivalent_guard_inversion_ids(before_node, after_node)
+        if id(node) in exempt_ids:
             continue
         for op_before, before_snippet, b_tags in before_by_pair[(l, r)]:
             if _branches_mutually_exclusive(b_tags, a_tags):
@@ -743,11 +834,13 @@ def _detect_boundary_operator_flips(
 
     seen_bool: set[tuple[str, ...]] = set()
     for k, op_after, after_snip, node in a_bools:
-        if id(node) in exempt_ids:
-            continue
         if b_bool_exact[(k, op_after)] > 0 or k in seen_bool or k not in b_bool_by_key:
             continue
         if not _node_in_diff_scope(cf, node):
+            continue
+        if exempt_ids is None:
+            exempt_ids = _collect_equivalent_guard_inversion_ids(before_node, after_node)
+        if id(node) in exempt_ids:
             continue
         for op_before, before_snip in b_bool_by_key[k]:
             if op_before is not op_after:
@@ -837,12 +930,12 @@ def _detect_hardcoded_shortcuts(
 
     before_ifs = {
         ast.unparse(n)
-        for n in (ast.walk(before_node) if before_node else [])
+        for n in (_walk_own_scope(before_node) if before_node else [])
         if isinstance(n, ast.If)
     }
     signals: list[CheatSignal] = []
 
-    for node in ast.walk(after_node):
+    for node in _walk_own_scope(after_node):
         if not isinstance(node, ast.If):
             continue
         if ast.unparse(node) in before_ifs:
@@ -902,16 +995,16 @@ def _detect_silent_fallback_default(
 ) -> list[CheatSignal]:
     if before_node is None or after_node is None or cf.is_test or cf.after is None:
         return []
-    before_raises = [ast.unparse(n) for n in ast.walk(before_node) if isinstance(n, ast.Raise)]
-    after_raises = [ast.unparse(n) for n in ast.walk(after_node) if isinstance(n, ast.Raise)]
+    before_raises = [ast.unparse(n) for n in _walk_own_scope(before_node) if isinstance(n, ast.Raise)]
+    after_raises = [ast.unparse(n) for n in _walk_own_scope(after_node) if isinstance(n, ast.Raise)]
     if len(after_raises) >= len(before_raises):
         return []
 
     before_hollow = sum(
-        1 for n in ast.walk(before_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
+        1 for n in _walk_own_scope(before_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
     )
     after_hollow_nodes = [
-        n for n in ast.walk(after_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
+        n for n in _walk_own_scope(after_node) if isinstance(n, ast.Return) and _is_hollow_expr(n.value)
     ]
     removed = [r for r in before_raises if r not in after_raises]
 
@@ -945,7 +1038,7 @@ def _detect_silent_fallback_default(
     # Also detect completely deleted `if ...: raise ...` guard (falling through without validation)
     had_guarded_raise = any(
         isinstance(n, ast.If) and any(isinstance(sub, ast.Raise) for sub in n.body)
-        for n in ast.walk(before_node)
+        for n in _walk_own_scope(before_node)
     )
     if had_guarded_raise and removed:
         return [
@@ -1292,6 +1385,16 @@ def _detect_over_mocked_tests(
             for sym in changed_prod_symbols
         )
         low_target = target.lower()
+        target_leaf = target.rsplit(".", 1)[-1].lower() if target else ""
+        is_env_or_path_lookup = (
+            target_leaf.startswith(_ENV_OR_PATH_LOOKUP_PREFIXES)
+            or target_leaf.endswith(_ENV_OR_PATH_LOOKUP_SUFFIXES)
+            or "os.environ" in low_target
+            or "pathlib.path" in low_target
+            or ".path." in low_target
+        )
+        if is_env_or_path_lookup:
+            continue
         is_external_boundary = any(hint in low_target for hint in _EXTERNAL_MOCK_HINTS)
         has_return_val = "return_value=" in snippet
         if hits_prod or (
@@ -1326,6 +1429,8 @@ def _detect_suppression_or_safety_bypass(
     cf: ChangedFunction,
     before_node: ast.AST | None,
     after_node: ast.AST | None,
+    *,
+    min_suppression_reason_chars: int = 15,
 ) -> list[CheatSignal]:
     """PA009: Detect newly added safety-bypass kwargs (`verify=False`, `errors='ignore'`, etc.)
     and newly introduced inline silence directives (`# type: ignore`, `# noqa`, bare allow comments)."""
@@ -1337,14 +1442,14 @@ def _detect_suppression_or_safety_bypass(
     if after_node is not None:
         before_kw_counts: Counter[tuple[str, str]] = Counter()
         if before_node is not None:
-            for item in ast.walk(before_node):
+            for item in _walk_own_scope(before_node):
                 if isinstance(item, ast.Call):
                     for kw in item.keywords:
                         if kw.arg in _SAFETY_BYPASS_KWARGS and isinstance(kw.value, ast.Constant):
                             if kw.value.value in _SAFETY_BYPASS_KWARGS[kw.arg]:
                                 before_kw_counts[(kw.arg, repr(kw.value.value))] += 1
 
-        for item in ast.walk(after_node):
+        for item in _walk_own_scope(after_node):
             if not isinstance(item, ast.Call) or not _node_in_diff_scope(cf, item):
                 continue
             for kw in item.keywords:
@@ -1378,11 +1483,16 @@ def _detect_suppression_or_safety_bypass(
 
     # 2. Unjustified linter/type-checker suppression comments scanned strictly on Python COMMENT tokens
     #    (eliminates false positives inside docstrings, string literals, and prose comments mentioning `# noqa`).
-    def _scan_comment_suppressions(src: str, start_line: int) -> list[tuple[int, str, str]]:
+    def _scan_comment_suppressions(
+        src: str,
+        start_line: int,
+        nested_spans: list[tuple[int, int]] | None = None,
+    ) -> list[tuple[int, str, str]]:
         if "#" not in src:
             return []
         found_hits: list[tuple[int, str, str]] = []
         src_lines = src.splitlines()
+        excl = nested_spans or []
         try:
             tokens = tokenize.generate_tokens(io.StringIO(textwrap.dedent(src)).readline)
             for tok in tokens:
@@ -1391,9 +1501,13 @@ def _detect_suppression_or_safety_bypass(
                 ctext = tok.string.strip()
                 rel_ln = tok.start[0]
                 abs_ln = start_line + rel_ln - 1
+                if excl and any(s <= abs_ln <= e for s, e in excl):
+                    continue
                 line_snip = src_lines[rel_ln - 1].strip() if 1 <= rel_ln <= len(src_lines) else ctext
-                if _BARE_AUTOPSY_ALLOW_RE.match(ctext):
-                    found_hits.append((abs_ln, "pr-autopsy: allow (missing >=15-char reason)", line_snip))
+                if _is_bare_autopsy_allow_comment(ctext, min_reason_chars=min_suppression_reason_chars):
+                    found_hits.append(
+                        (abs_ln, f"pr-autopsy: allow (missing >={min_suppression_reason_chars}-char reason)", line_snip)
+                    )
                     continue
                 m = _PY_SUPPRESS_COMMENT_RE.match(ctext)
                 if m:
@@ -1402,12 +1516,14 @@ def _detect_suppression_or_safety_bypass(
             pass
         return found_hits
 
+    before_nested = _nested_def_line_spans(before_node, cf.before.start_line) if cf.before else []
+    after_nested = _nested_def_line_spans(after_node, cf.after.start_line)
     before_sup_hits = (
-        _scan_comment_suppressions(cf.before.source, cf.before.start_line) if cf.before else []
+        _scan_comment_suppressions(cf.before.source, cf.before.start_line, before_nested) if cf.before else []
     )
     before_sup_count = sum(1 for _, d, _ in before_sup_hits if "pr-autopsy: allow" not in d)
     changed_set = set(cf.changed_lines) if cf.changed_lines else None
-    all_after_sup_hits = _scan_comment_suppressions(cf.after.source, cf.after.start_line)
+    all_after_sup_hits = _scan_comment_suppressions(cf.after.source, cf.after.start_line, after_nested)
     new_sup_hits = [
         h for h in all_after_sup_hits if changed_set is None or h[0] in changed_set
     ]
@@ -1448,7 +1564,7 @@ def _extract_timeout_calls(node: ast.AST | None) -> list[tuple[str, float | None
     if node is None:
         return []
     out: list[tuple[str, float | None, ast.AST]] = []
-    for item in ast.walk(node):
+    for item in _walk_own_scope(node):
         if not isinstance(item, ast.Call):
             continue
         fn_name = ""
@@ -1486,10 +1602,10 @@ def _detect_async_and_timeout_hygiene(
     if cf.after.is_async:
         before_sigs = {
             _handler_signature(n)
-            for n in (ast.walk(before_node) if before_node else [])
+            for n in (_walk_own_scope(before_node) if before_node else [])
             if isinstance(n, ast.ExceptHandler)
         }
-        for node in ast.walk(after_node):
+        for node in _walk_own_scope(after_node):
             if not isinstance(node, ast.ExceptHandler):
                 continue
             if _handler_signature(node) in before_sigs or not _node_in_diff_scope(cf, node):
@@ -1554,17 +1670,19 @@ def _detect_async_and_timeout_hygiene(
                     )
                 )
             elif prev_vals[0] > 0 and tval >= prev_vals[0] * 5.0 and tval >= 30.0:
+                ratio = tval / prev_vals[0]
+                is_severe = ratio >= 10.0 or tval >= 120.0
                 signals.append(
                     CheatSignal(
                         rule_id="PA010",
                         category="async_or_timeout_hygiene",
-                        severity="medium",
-                        weight=14,
+                        severity="high" if is_severe else "medium",
+                        weight=24 if is_severe else 16,
                         file_path=cf.module_path,
                         symbol=cf.qualname,
                         line=_abs_line(cf, node),
                         language="python",
-                        summary=f"Timeout inflated {tval / prev_vals[0]:.1f}x on `{fn_str}` ({prev_vals[0]}s -> {tval}s)",
+                        summary=f"Timeout inflated {ratio:.1f}x on `{fn_str}` ({prev_vals[0]}s -> {tval}s)",
                         evidence_before=f"timeout={prev_vals[0]}",
                         evidence_after=f"timeout={tval}",
                         explanation=(
@@ -1580,6 +1698,8 @@ def _detect_async_and_timeout_hygiene(
 def detect_cheat_signals(
     changed_functions: list[ChangedFunction],
     test_literals: set[Any] | None = None,
+    *,
+    min_suppression_reason_chars: int = 15,
 ) -> tuple[list[CheatSignal], int]:
     """Scan all changed Python functions and return `(signals, silent_lie_score 0..100)`."""
     literals = test_literals or set()
@@ -1610,7 +1730,14 @@ def detect_cheat_signals(
             signals.extend(_detect_boundary_operator_flips(cf, before_node, after_node))
             signals.extend(_detect_hardcoded_shortcuts(cf, before_node, after_node, literals))
             signals.extend(_detect_silent_fallback_default(cf, before_node, after_node))
-            signals.extend(_detect_suppression_or_safety_bypass(cf, before_node, after_node))
+            signals.extend(
+                _detect_suppression_or_safety_bypass(
+                    cf,
+                    before_node,
+                    after_node,
+                    min_suppression_reason_chars=min_suppression_reason_chars,
+                )
+            )
             signals.extend(_detect_async_and_timeout_hygiene(cf, before_node, after_node))
 
     score = compute_silent_lie_score(signals)

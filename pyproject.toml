@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pr-autopsy"
-version = "2.4.0"
-description = "Counterfactual PR interrogator that catches AI-introduced silent regressions and test-gaming reward hacks via multi-language AST diffing and isolated differential execution."
+version = "3.0.0"
+description = "Counterfactual PR interrogator catching AI-introduced silent regressions, cross-file contract breaks, and test-gaming reward hacks via Ghost Test Transplant, multi-language AST diffing, and isolated differential sandboxes."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

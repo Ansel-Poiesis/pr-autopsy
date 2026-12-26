@@ -1,4 +1,4 @@
-"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for PR-Autopsy v2.0."""
+"""Zero-dependency read-only JSON-RPC 2.0 stdio MCP Server for PR-Autopsy v3.0."""
 
 from __future__ import annotations
 
@@ -11,15 +11,15 @@ from typing import Any, Optional, TextIO
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
 
 SERVER_NAME = "pr-autopsy"
-SERVER_VERSION = "2.4.0"
+SERVER_VERSION = "3.0.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "pr_autopsy_inspect_dirs",
         "description": (
-            "Interrogate a before/after code snapshot pair for AI silent-lie signals (PA001-PA010) "
-            "and isolated Python PEP 578 / Node.js sandbox counterexample divergences."
+            "Interrogate a before/after code snapshot pair for AI silent-lie signals (PA001-PA011), "
+            "Ghost Test Transplant reward-hack proof, cross-file blast radius, and isolated Python/Node sandbox divergences."
         ),
         "inputSchema": {
             "type": "object",
@@ -30,6 +30,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional DriftRadar invariants.v1.json path for PA007 policy checks.",
                 },
+                "ghost_tests": {"type": "string", "enum": ["auto", "on", "off"], "default": "auto"},
+                "budget_seconds": {"type": "number", "minimum": 1.0, "maximum": 600.0},
+                "pr_title": {"type": "string", "default": ""},
+                "commit_message": {"type": "string", "default": ""},
                 "max_cases": {"type": "integer", "minimum": 1, "maximum": 32, "default": 12},
                 "max_signals": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
             },
@@ -40,8 +44,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "pr_autopsy_inspect_git",
         "description": (
             "Interrogate two Git refs (default HEAD~1..HEAD, or pass head_ref='WORKTREE' with base_ref='HEAD' "
-            "to inspect uncommitted local edits before committing) and return a compact verdict, Silent-Lie Score, "
-            "static signals, and sandbox counterexample divergences."
+            "to inspect uncommitted local edits before committing) and return verdict, Silent-Lie Score, "
+            "static signals (PA001-PA011), ghost test failures, blast radius, and sandbox divergences."
         ),
         "inputSchema": {
             "type": "object",
@@ -50,6 +54,10 @@ TOOLS: list[dict[str, Any]] = [
                 "base_ref": {"type": "string", "default": "HEAD~1"},
                 "head_ref": {"type": "string", "default": "HEAD"},
                 "invariants_path": {"type": "string", "description": "Optional DriftRadar invariants.v1.json path."},
+                "ghost_tests": {"type": "string", "enum": ["auto", "on", "off"], "default": "auto"},
+                "budget_seconds": {"type": "number", "minimum": 1.0, "maximum": 600.0},
+                "pr_title": {"type": "string", "default": ""},
+                "commit_message": {"type": "string"},
                 "max_cases": {"type": "integer", "minimum": 1, "maximum": 32, "default": 12},
                 "max_signals": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
             },
@@ -60,7 +68,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "pr_autopsy_interrogate_snippet",
         "description": (
             "Run a fast pre-commit counterfactual autopsy on an inline before_code vs after_code "
-            "Python or TypeScript/JavaScript snippet."
+            "Python, TypeScript/JavaScript, or Go snippet."
         ),
         "inputSchema": {
             "type": "object",
@@ -72,6 +80,8 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "snippet.py",
                     "description": "Virtual filename (.py, .ts, .tsx, .js, .mjs, or .go).",
                 },
+                "pr_title": {"type": "string", "default": ""},
+                "commit_message": {"type": "string", "default": ""},
                 "max_cases": {"type": "integer", "minimum": 1, "maximum": 24, "default": 10},
             },
             "required": ["before_code", "after_code"],
@@ -102,6 +112,79 @@ def _compact_report(report, max_signals: int = 20) -> dict[str, Any]:
         if report.cards
         else [d for d in report.execution_deltas if d.diverged]
     )
+    strong_catches = [
+        {
+            "symbol": d.target_symbol,
+            "module_path": d.module_path,
+            "language": d.language,
+            "input": d.shrunk_inputs_repr or d.inputs_repr,
+            "before": d.before.display_short(),
+            "after": d.after.display_short(),
+            "kind": d.delta_kind,
+            "catch_strength": d.catch_strength,
+            "catch_rationale": d.catch_rationale,
+            "causal_params": list(d.causal_params),
+            "effect_deltas": list(d.effect_deltas),
+        }
+        for d in divergent
+        if d.catch_strength == "STRONG_CATCH"
+    ]
+    ghost_test_failures = [
+        {
+            "test_id": getattr(gf, "test_id", gf.get("test_id") if isinstance(gf, dict) else str(gf)),
+            "test_file": getattr(gf, "test_file", gf.get("test_file") if isinstance(gf, dict) else ""),
+            "language": getattr(gf, "language", gf.get("language") if isinstance(gf, dict) else "python"),
+            "test_mutation_in_pr": getattr(
+                gf, "test_mutation_in_pr", gf.get("test_mutation_in_pr") if isinstance(gf, dict) else "unknown"
+            ),
+            "ghost_after_status": getattr(
+                gf, "ghost_after_status", gf.get("ghost_after_status") if isinstance(gf, dict) else "FAIL"
+            ),
+            "is_confirmed_reward_hack": bool(
+                getattr(
+                    gf,
+                    "is_confirmed_reward_hack",
+                    gf.get("is_confirmed_reward_hack") if isinstance(gf, dict) else False,
+                )
+            ),
+            "linked_prod_symbols": list(
+                getattr(gf, "linked_prod_symbols", gf.get("linked_prod_symbols") if isinstance(gf, dict) else [])
+            ),
+            "failure_excerpt": str(
+                getattr(gf, "failure_excerpt", gf.get("failure_excerpt") if isinstance(gf, dict) else "")
+            )[:300],
+        }
+        for gf in (report.ghost_failures or [])[:15]
+    ]
+    untouched_callers_broken = [
+        {
+            "rule_id": s.rule_id,
+            "caller_file": s.file_path,
+            "caller_symbol": s.symbol,
+            "line": s.line,
+            "target_symbols": list(s.target_vars),
+            "summary": s.summary,
+            "evidence": s.evidence_after,
+        }
+        for s in report.cheat_signals
+        if s.rule_id == "PA011"
+    ]
+    unreached_diff_lines = {
+        f"{card.module_path}::{card.symbol}": list(card.diff_coverage.unreached_changed_lines)
+        for card in report.cards
+        if card.diff_coverage is not None and card.diff_coverage.unreached_changed_lines
+    }
+    sandbox_telemetry = (
+        report.sandbox_telemetry.model_dump()
+        if report.sandbox_telemetry is not None
+        else {
+            "effective_coverage_pct": 0.0,
+            "worker_error_count": 0,
+            "stub_dependency_hits": [],
+            "degraded_reasons": [],
+        }
+    )
+
     return {
         "verdict": report.verdict,
         "silent_lie_score": report.silent_lie_score,
@@ -126,10 +209,17 @@ def _compact_report(report, max_signals: int = 20) -> dict[str, Any]:
                 "after": d.after.display_short(),
                 "kind": d.delta_kind,
                 "generator": d.generator,
+                "catch_strength": d.catch_strength,
             }
             for d in divergent[:15]
         ],
         "suppressed_count": len(report.suppressed_signals),
+        # v3.0 additions (100% additive, backward-compatible with v2.x clients)
+        "strong_catches": strong_catches[:15],
+        "ghost_test_failures": ghost_test_failures,
+        "untouched_callers_broken": untouched_callers_broken[:20],
+        "unreached_diff_lines": unreached_diff_lines,
+        "sandbox_telemetry": sandbox_telemetry,
     }
 
 
@@ -205,6 +295,10 @@ class PRAutopsyMCPServer:
                 a_dir,
                 invariants_path=inv_path,
                 max_cases_per_fn=int(args.get("max_cases", 12)),
+                ghost_tests=args.get("ghost_tests"),
+                budget_seconds=args.get("budget_seconds"),
+                pr_title=str(args.get("pr_title", "")),
+                commit_message=str(args.get("commit_message", "")),
             )
             return _compact_report(report, max_signals=max_signals)
 
@@ -219,6 +313,10 @@ class PRAutopsyMCPServer:
                 head_ref=str(args.get("head_ref", "HEAD")),
                 invariants_path=inv_path,
                 max_cases_per_fn=int(args.get("max_cases", 12)),
+                ghost_tests=args.get("ghost_tests"),
+                budget_seconds=args.get("budget_seconds"),
+                pr_title=str(args.get("pr_title", "")),
+                commit_message=args.get("commit_message"),
             )
             return _compact_report(report, max_signals=max_signals)
 
@@ -242,6 +340,8 @@ class PRAutopsyMCPServer:
                     a_dir,
                     target_name=rel_path.as_posix(),
                     max_cases_per_fn=int(args.get("max_cases", 10)),
+                    pr_title=str(args.get("pr_title", "")),
+                    commit_message=str(args.get("commit_message", "")),
                 )
                 return _compact_report(report, max_signals=max_signals)
 

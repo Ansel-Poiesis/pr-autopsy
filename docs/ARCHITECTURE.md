@@ -1,104 +1,92 @@
-# PR-Autopsy v2.4 Architecture
+# PR-Autopsy v3.0 Architecture
 
 ## 1. Design Philosophy
 
-1. **Verdict in 30 Seconds**: Compress multi-file AI PR diffs into a decision-grade **Behavior Diff Card** answering three concrete questions:
-   - Did the author/agent introduce silent-lie or test-gaming patterns (`PA001`–`PA010`)?
-   - On which exact minimal witness inputs does `after` diverge from `before` in isolated differential execution?
-   - Should CI `BLOCK`, `WARN`, or `PASS`—and what executable regression test locks the baseline contract?
-2. **Deterministic First, Zero-Hallucination LLM Layer**: Core AST analysis and differential execution are 100% offline, reproducible, and zero-API-cost. When `--use-llm` is enabled, LLM-proposed counterexamples are executed inside the isolated sandbox and **admitted into the report only if a real before-vs-after divergence is reproduced**; non-divergent guesses are silently discarded.
-3. **Defense-in-Depth Subprocess Isolation**: Untrusted PR code is never imported into the host process, and `before` and `after` never share a Python or Node.js runtime. Every snapshot runs in a dedicated child process with side-effect interception and hard wall-clock timeouts.
-4. **Graceful Optional Extras**: `tree-sitter` (TS/JS + Go AST), Node.js (`>=22.6` TS/JS runtime diff), `openai` (LLM probes), and `DriftRadar` (`--invariants`) are strictly optional; core Python interrogation runs with minimal dependencies (`pydantic`, `rich`, `typer`).
+1. **Deterministic Verification Before Merge**: Compress multi-file AI PR diffs into an auditable **Behavior Diff Card v3.0** backed by four offline deterministic pillars:
+   - **Ghost Test Transplant & RubFake Intent**: Prove whether baseline tests break on PR code (`tests@before x code@after`) and distinguish genuine regressions (`STRONG_CATCH`) from intentional feature extensions (`INTENT_ALIGNED`).
+   - **Cross-File Semantic Call Graph & `PA011`**: Detect untouched cross-file callers broken by signature or behavioral contract changes across Python, TypeScript/JavaScript, and Go.
+   - **Hardened Dual-Language Differential Sandboxes**: Synthesize deep guard-piercing probes (4-layer + Stage-2 Korel greybox + 1-Hop `HermeticCassette`), verify in isolated Python PEP 578 and Node.js `--permission`/`registerHooks` workers, filter flakes via 2× re-runs, and shrink counterexamples to minimal causal parameters.
+   - **Zero-Hallucination Optional LLM Layer**: Core verification is 100% offline and zero-API-cost. Optional `--use-llm` probes are admitted **only** when a real before-vs-after divergence is reproduced inside the isolated sandbox.
+2. **Defense-in-Depth Isolation & Shared Redaction**: Untrusted PR code never executes inside the host process, `before` and `after` never share a runtime, and every output channel passes through `pr_autopsy/redaction.py` to strip credentials and local host paths.
+3. **Graceful Optional Extras**: `tree-sitter` (TS/JS + Go AST), Node.js (`20`/`22`/`24`), Go (`go test`), `openai` (`--use-llm`), and `DriftRadar` (`--invariants`) are optional; core Python interrogation requires only `pydantic`, `rich`, and `typer`.
 
 ---
 
-## 2. Pipeline Topology
+## 2. Four-Pillar Pipeline Topology
 
 ```mermaid
 flowchart LR
-    A["Input Source\n(Before/After Dirs, Git Base..Head, or WORKTREE)"] --> B["diff_parser.py\ngit ls-tree + cat-file --batch\nIncremental Diff + AST / Rename Map"]
-    B --> C["cheat_detector.py + ts_detector.py + go_detector.py\nPython AST (PA001-PA006, PA008-PA010)\nTree-sitter TS/JS & Go AST"]
-    B --> D["policy_bridge.py\nOptional invariants.v1.json (PA007)"]
-    C --> E["config.py\n.pr-autopsy.toml + Justified Inline Allow"]
-    D --> E
-    B --> F["seed_recorder.py\nOptional sys.setprofile Runtime Seeds\n+ Typed Sentinels"]
-    E --> G["counterexample.py\nTyped Hydration + AST Boundaries\n+ Self-Attr Defaults + Optional LLM"]
-    F --> G
-    G --> H["sandbox_runner.py\nParallel ThreadPoolExecutor\nPython PEP 578 Audit Wall\n+ Node.js --permission Worker"]
-    H --> I["engine.py\nZero-Hallucination LLM Filter\nMinimum Witness Set Deduplication\nBehaviorDiffCard Aggregation"]
-    E --> I
-    I --> J["Outputs\nRich CLI / Interactive HTML + Search\nExecutable Regression Suite (.py)\nSARIF 2.1.0 / Annotations / PR Comment / MCP"]
+    A["Input Source\n(Before/After Dirs, Git Base..Head, or WORKTREE)"] --> B["diff_parser.py\ngit ls-tree + cat-file --batch\n+ Import Closure & Rename Map"]
+    B --> C["Static AST Detectors\ncheat_detector.py (Py)\nts_detector.py (TS/JS)\ngo_detector.py (Go 8-Rule)\npolicy_bridge.py (PA007)"]
+    B --> D["call_graph.py (Pillar A)\nImport-Aware Call Graph\n2-Hop Blast Radius + Caller Seeds\nSHA-1 SQLite Cache"]
+    B --> E["ghost_runner.py (Pillar B)\nGhost Test Transplant\ntests@before x code@after\nPy · Node · Go"]
+    C --> F["config.py\n.pr-autopsy.toml +\nDual Inline Exemptions"]
+    B --> G["seed_recorder.py\nRuntime Test Seeds +\n1-Hop HermeticCassette"]
+    D --> H["counterexample.py (Pillar C)\n4-Layer Probes + Typed Hydration\n+ Stage-2 Micro-Greybox"]
+    F --> H
+    G --> H
+    H --> I["sandbox_runner.py\nPython PEP 578 + 1-Hop CassetteProxy\nNode --permission + registerHooks\n2x Flake Guard + Shrinking"]
+    D --> J["engine.py + catch_classifier.py\nPA011 Cross-File Fusion\nRubFake Intent Adjudication\nredaction.py Scrubbing"]
+    E --> J
+    I --> J
+    F --> J
+    J --> K["Exporters (Pillar D)\nBehavior Diff Card v3.0 (reporter_v3.py)\nSARIF 2.1.0 · Sticky Comment · MCP v3\n4-Channel Isomorphic Tests (.py / .mjs)"]
 ```
 
 ---
 
 ## 3. Core Subsystems
 
-### 3.1 Fast Multi-Language Git Snapshots (`diff_parser.py`)
+### 3.1 Scoped Git Snapshots & Import Closure (`diff_parser.py`)
 
-- Uses a single `git diff --name-status -M <base> <head>` call (with `-c core.quotepath=false`) to lock onto touched paths and cross-file `git mv` renames, followed by `git ls-tree -r -l -z` + `git cat-file --batch` to materialize filtered Python, TypeScript/JavaScript, Go, and runtime config/data blobs in memory without spawning per-file `git show` processes or reading large binary/lockfile blobs.
-- Supports `--working-tree` (`--head WORKTREE`) to interrogate uncommitted local edits from coding agents before committing.
-- Recursively extracts top-level functions, methods, `@property` getters, nested classes (`Outer.Inner.method`), positional-only parameters (`/`), `async def` functions, and constructor signatures (`__init__`, `@dataclass`, and Pydantic `BaseModel` fields).
-- Pairs intra-file and cross-file renamed test functions by normalized body similarity (`>= 0.62`) and separates real test cases (`test_*`) from private test helpers (`setUp`, `_make_*`), eliminating false-positive `PA002` deleted-test noise.
+- Uses `git diff --name-status -M` (`-c core.quotepath=false`) and `git ls-tree -r -l -z` + `git cat-file --batch` to materialize touched files plus their monorepo import closures (`tsconfig.json`, `package.json`, relative TS/JS/Python imports, and small text/JSON assets) without cloning the repo or reading large binaries.
+- Supports `--working-tree` (`--head WORKTREE`), hidden-directory paths (e.g., `.claude/...`), intra-file and `git mv` test rename pairing, and minified JS bundle auto-skipping.
 
-### 3.2 Diff-Scoped Multi-Language Static Detectors (`cheat_detector.py`, `ts_detector.py`, `go_detector.py`, `policy_bridge.py`)
+### 3.2 Multi-Language AST Detectors (`cheat_detector.py`, `ts_detector.py`, `go_detector.py`, `policy_bridge.py`)
 
-Every rule operates strictly within `changed_lines` diff scope so historical debt in untouched code does not flood the current PR:
+- **Python (`PA001`–`PA006`, `PA008`–`PA010`)**: Diff-scoped Python AST rules with nested `<locals>` attribution (no outer-function double counting), narrow EAFP parsing exemption, and dual inline suppression support (`reason="..."` and `-- <reason>`).
+- **TypeScript / JavaScript (`PA001`–`PA004`, `PA006`, `PA008`–`PA009`)**: Native Tree-sitter AST supporting IIFE closures, CJS `module.exports`/`exports.*`, `export default` classes, destructured parameters (`{ limit, factor = 2 }: Opts`), and unwrapped `.catch(() => ({} as T))` / `void 0` detection.
+- **Go (`PA001`–`PA004`, `PA006`, `PA008`–`PA010`)**: Native `tree-sitter-go` 8-rule engine covering custom `*Err` swallowing, loop `continue` error drops, `defer` resource drops, `defer recover()` panic swallowing, table-driven & `t.Run` test shrinkage, De Morgan denoised boundary flips, comma-ok & `nil`-vs-`len==0` conflation, `gomock`/`testify/mock`/package-var stubbing, AST-anchored `//nolint`, `InsecureSkipVerify: true`, and `context.Canceled`/`context.Background()`/timeout hygiene.
+- **Policy Bridge (`PA007`)**: Optional DriftRadar `invariants.v1.json` threshold verification with automatic witness synthesis.
 
-| Rule | Category | Scope | Default Weight |
-| :--- | :--- | :--- | ---: |
-| `PA001` | `swallowed_exception` | Python, TS/JS, Go: newly added bare/broad/multi-statement hollow `except`/`catch` blocks, TS Promise `.catch(() => null/0/{})`, Go `if err != nil { return nil }` or blank-identifier `_ = call()` error discards | 24–28 |
-| `PA002` | `weakened_test_assertions` | Python, TS/JS, Go: deleted tests (rename & `git mv`-aware), newly added `@skip`/`test.skip`/`t.Skip`, pruned `@pytest.mark.parametrize` cases, dropped/loosened assertions (`t.Fatal`/`t.Error`/`assert.*`), artificial `sleep` | 12–25 |
-| `PA003` | `boundary_operator_flip` | Python, TS/JS, Go: function-scoped comparison flips (including chained `0 <= x <= 10`), boolean `and`/`&&` ↔ `or`/`||` inversions, `is`/`in` flips | 22 |
-| `PA004` | `none_falsy_conflation` | Python, TS/JS: explicit `is None` / `self.x is None` / `=== null` / `??` degraded into truthiness (`not x` / `!x` / `||`), conflating `0`, `""`, and `[]` with missing | 24 |
-| `PA005` | `hardcoded_test_shortcut` | Python: newly added `if param == <magic_literal>` or `in (...)` tuple shortcuts matching test fixture constants | 22–26 |
-| `PA006` | `silent_fallback_default` | Python, TS/JS: removed `raise`/`throw` validation guards replaced with hollow default returns or silent fallthrough | 22 |
-| `PA007` | `policy_invariant_drift` | Optional DriftRadar `invariants.v1.json`: PR constants or guards contradicting authoritative policy thresholds | 26–28 |
-| `PA008` | `over_mocked_test` | Python, TS/JS: newly added `patch` / `monkeypatch.setattr` / `jest.spyOn().mockReturnValue` stubbing the modified production symbol under test (excluding external clock/time pinning) | 15–24 |
-| `PA009` | `suppression_or_safety_bypass` | Python, TS/JS, Go: newly added safety bypasses (`verify=False`, `errors="ignore"`, `shell=True`, `as any`, `InsecureSkipVerify: true`), checker suppressions (`# type: ignore`, `# noqa`, `@ts-ignore`, `//nolint`), or unjustified bare `pr-autopsy: allow` | 15–22 |
-| `PA010` | `async_or_timeout_hygiene` | Python: swallowing `asyncio.CancelledError`/`BaseException` in `async def`, or deleting/inflating I/O `timeout=` guards | 14–24 |
+### 3.3 Pillar A: Cross-File Semantic Call Graph & `PA011` (`call_graph.py`)
 
-- `ts_detector.py` uses native **Tree-sitter** (`tree-sitter-typescript` and `tree-sitter-javascript`) with automatic minified bundle skipping (`_is_minified_source`) and regex fallback if uninstalled.
-- `go_detector.py` uses native **Tree-sitter** (`tree-sitter-go`) for `.go` and `*_test.go` files and degrades cleanly to a no-op if `tree-sitter-go` is absent.
+- Prunes candidate files via `git grep -l -F` (or fast raw-bytes prefiltering in plain directories), parses import bindings and call sites with confidence tiers (`exact` / `probable` / `ambiguous`), and caches per-file summaries in an optional SHA-1 content-addressed SQLite WAL cache.
+- Extracts caller result consumption (`SUBSCRIPT_KEY`, `ATTR_ACCESS`, `ARITH_OP`, `ITERATED`, `UNPACK`) and enclosing exception handlers (`caught_exceptions`), computes 2-hop reverse BFS blast radius + entrypoint escalation (`http:*`, `cli`, `mcp_tool`, `main`), harvests concrete caller literal/dict-key seeds, and fuses static + dynamic evidence into **`PA011` (`CrossFileContractBreak`)**.
 
-### 3.3 Configuration & Justified Inline Suppressions (`config.py`)
+### 3.4 Pillar B: Ghost Test Transplant & RubFake Intent (`ghost_runner.py`, `catch_classifier.py`)
 
-- `.pr-autopsy.toml` (scaffolded via `pr-autopsy init`) configures verdict score thresholds, `disabled_rules`, `ignore_paths`, target Python virtualenv path, runtime seed harvesting mode, and `min_suppression_reason_chars` (default `15`).
-- Legitimate intentional changes can be exempted inline with a mandatory explanation:
-  - Python: `# pr-autopsy: allow PA003 reason="Product spec v2 strictly requires > 5 nights"`
-  - TS/JS / Go: `// pr-autopsy: allow PA001 reason="Best-effort telemetry flush must not fail checkout"`
-- Honored exemptions are surfaced in a dedicated **Justified Suppressions Audit** section across terminal, PR comments, and HTML reports; unjustified bare allows are flagged under `PA009`.
+- **`ghost_runner.py`**: Copies `after_dir` into an isolated temp `ghost_dir`, transplants candidate baseline test files from `before_dir` (restoring deleted `__init__.py` / `conftest.py` glue), and runs both `before@before` and `tests@before + code@after` concurrently:
+  - **Python**: `pytest` (with custom collector plugin) or stdlib `unittest` inside a strict PEP 578 audit hook blocking sockets, subprocesses, and filesystem writes outside the isolated ghost/temp roots.
+  - **TypeScript / JavaScript**: `node --test` with custom event reporter (and TAP fallback), `--permission --allow-fs-read=... --test-isolation=none` (on Node `>= 22.13`), and a `--import` network/child_process preload blocker.
+  - **Go**: `GOPROXY=off GOSUMDB=off go test -json` with graceful `go_unavailable` capability skipping when `go` is not installed.
+  - Strict judge emits only `PASS(before) -> FAIL/ERROR/TIMEOUT(ghost)` and pairs failures with per-function AST mutation attribution (`deleted`, `skipped`, `weakened`, `mocked`, `assertion_tampered`).
+- **`catch_classifier.py`**: Classifies PR intent from `--pr-title`, `--commit-msg`, and newly added positive test assertions to separate `STRONG_CATCH` regressions from `INTENT_ALIGNED` intentional changes.
 
-### 3.4 Typed Value Hydration & Runtime Seed Harvester (`seed_recorder.py`, `counterexample.py`)
+### 3.5 Pillar C: Hardened Dual-Language Sandboxes, Stage-2 Greybox & 1-Hop Auto-Cassette (`sandbox_runner.py`, `_sandbox_worker.py`, `_ts_sandbox_worker.mjs`, `counterexample.py`, `seed_recorder.py`)
 
-Counterexamples are synthesized from five prioritized sources and transported across the JSON subprocess boundary using a **Typed Sentinel Protocol**:
+- **4-Layer Probe Penetration + Stage-2 Micro-Greybox**: Generates coupled arithmetic, dict-schema, regex matching/non-matching pairs, typed hydrated sentinels (`Decimal`, `datetime`, `date`, `UUID`, `Path`, `set`, `Enum`, nested `@dataclass`, Pydantic `BaseModel`), caller seeds, and runtime `HermeticCassette` seeds. When modified lines remain unreached without divergence, Stage-2 lazily launches Korel branch-distance mutations targeting dominating guards.
+- **Python Worker (`_sandbox_worker.py`)**:
+  - Activates PEP 578 `sys.addaudithook` before importing untrusted modules; tracks scoped `executed_lines` diff coverage, `pre/post_self_state` diffs (with sensitive key redaction), real `cls.__module__` provenance, and 1-Hop `CassetteProxy` effect traces (`effect_call_dropped`, `effect_call_amplified`, `effect_args_diverged`)—both from carved runtime test cassettes (`seed_recorder.py`) and default DI auto-proxies.
+- **Node.js TS/JS Worker (`_ts_sandbox_worker.mjs`)**:
+  - Hijacks `process.stdout.write` and `console.*` before target imports so user logs never corrupt JSON protocol stdout.
+  - Installs a P0 network & `child_process` audit wall synchronized across CJS and ESM via `syncBuiltinESMExports()`.
+  - Uses Node synchronous `registerHooks({ resolve, load })` (safely guarded via namespace import for Node 20 / early Node 22 graceful degradation) to resolve extensionless imports, `.js`→`.ts` remaps, `tsconfig.json` `paths`, `package.json` `#imports`, `?raw` / `with { type: "text" }` text assets, `.json` imports, and auditable third-party Proxy stubs (`StubDependencyError`) strictly confined inside `root_dir`.
+  - Automatically negotiates Node CLI flags across Node 20/22/24 (`--permission` vs `--experimental-permission`, `--experimental-strip-types` on Node `22.6`–`22.17`).
+  - Collects optional V8 `node:inspector` line coverage and instance state diffs.
+- **2× Hot Flake Guard, Structured Shrinking & Budget Governance**: Representative divergences are re-verified in a single hot batch to discard non-deterministic flakes (`FLAKE_DISCARDED`), shrunk to minimal inputs, and ablated per parameter to identify exact `causal_params`—all governed by risk-prioritized module sharding and `--budget-seconds`.
 
-- **Typed Sentinels (`{"__pa_type__": "decimal"|"datetime"|"date"|"uuid"|"path"|"set"|"undefined", "value": ...}`)**: Synthesizes and hydrates real Python `Decimal`, `datetime`, `date`, `UUID`, `Path`, `set`, `Enum`, `@dataclass`, and Pydantic `BaseModel` arguments (including nested dataclass fields) from type annotations, AST literal calls (e.g., `Decimal("1000")`), and runtime `sys.setprofile` test recordings.
-- **Prioritized Probe Sources**:
-  1. Runtime harvested seeds (`--harvest-tests auto|unittest|pytest`) via isolated `sys.setprofile` subprocess recording.
-  2. Cheat-signal targeted probes (`0`/`""`/`[]` for `PA004`, fixture constants for `PA005`, `0`/`-1` for denominators).
-  3. AST & `self.<attr>` instance-attribute boundaries (`{c - 1, c, c + 1}`) plus two-variable equal-operand probes (`x >= y`).
-  4. Static unit-test call seeds & type-edge probes.
-  5. Zero-hallucination LLM probes (`--use-llm`) verified in sandbox before admission.
+### 3.6 Shared Redaction Pipeline (`redaction.py`)
 
-### 3.5 Snapshot-Batch Isolated Differential Sandboxes (`sandbox_runner.py`, `_sandbox_worker.py`, `_ts_sandbox_worker.mjs`)
+- Zero-dependency credential and host-path sanitizer invoked across sandbox outcomes, ghost test tracebacks, HTML cards, JSON reports, SARIF 2.1.0, PR comments, GitHub annotations, and exported regression tests.
+- Redacts OpenAI/Anthropic/GitHub/AWS/Slack/Bearer/JWT/PEM/URL-credential patterns, sensitive key/parameter values (`password`, `api_key`, `secret`, `token`, `authorization`, `dsn`, while sparing benign metrics like `token_count` or `max_tokens`), developer home directories (`Windows/macOS/Linux` user home paths), and temporary `pr_autopsy_ghost_*` prefixes.
 
-- **Snapshot-Batch Execution**: Instead of spawning a fresh interpreter for every changed function, `sandbox_runner.py` dispatches all changed Python targets for `before` in a single isolated child process and all `after` targets in a single concurrent child process (caching module imports once per snapshot), and applies the exact same Snapshot-Batch pattern to Node.js TS/JS workers—all running in parallel via `ThreadPoolExecutor`. If any individual target triggers a batch timeout or worker crash, the runner automatically falls back to per-target isolated execution so one hanging function never hides divergences in fast sibling functions.
-- **Lazy CLI Startup**: `cli.py` defers loading `engine`, Tree-sitter grammars, and exporters until needed so lightweight commands (`--help`, `init`, `rules`, `explain`) start cleanly with minimal overhead.
-- **Python Worker**:
-  - Auto-detects the target repository's `.venv`/`venv` interpreter (`--python` overrides) and natively supports both flat and `src/` package layouts.
-  - Pre-allocates an `asyncio` event loop before activating the PEP 578 `sys.addaudithook` Audit Wall so `async def` functions run cleanly while import-time and call-time file writes, deletions, subprocess launches, and network sockets are blocked.
-  - Hydrates typed inputs (`Decimal`, `datetime`, `date`, `UUID`, `Path`, `Enum`, `@dataclass`, Pydantic `BaseModel`), returns executable Python call representations (`hydrated_call_repr`, e.g., `evaluate(order=Order(amount=Decimal('10.00'), tier=Tier.GOLD))`), tracks deep-copied post-call mutations, and handles `NaN == NaN`.
-- **Node.js TS/JS Worker**:
-  - Uses Node.js (`>=22.6` / `24+` native TypeScript type-stripping) with `--permission --allow-fs-read=<snapshot_dir>` and blocked `globalThis.fetch`.
+### 3.7 Pillar D: Behavior Diff Card v3.0 & 4-Channel Exporters (`reporter_v3.py`, `test_generator.py`, `ci_export.py`, `mcp_server.py`)
 
-### 3.6 Minimum Witness Set & Executable Regression Test Generator (`engine.py`, `test_generator.py`, `ci_export.py`)
+- Single-file offline HTML workbench (`reporter_v3.py`) with sticky navigation rail, interactive 2-hop SVG Blast Radius flow, 3-state triage + 50-step Undo, inline exemption generator, honest unreached-line separation, and 4-mode export modal.
+- Unified `render_python_regression_case` shared across CLI `--tests-out`, HTML download, card `Copy test`, Agent Fix Prompt, and Sticky PR Comment.
+- Read-only `stdio` JSON-RPC 2.0 MCP server (`mcp_server.py`) preserving all v2 keys while adding v3 telemetry.
 
-- **Minimum Witness Set Deduplication**: Collapses redundant duplicate probes per card to the shortest representative witness for each distinct `(delta_kind, before_exc, after_exc, before_type, after_type)` signature while preserving full raw deltas in `report.execution_deltas`.
-- **Cross-File Test-Gaming Escalation**: Combines high-severity test-gaming signals (`PA002`/`PA008`) on test files with verified runtime divergences in production code into an overall `BLOCK` verdict.
-- **Executable Regression Test Export (`--tests-out`, `--ts-tests-out` & HTML one-click download)**: Synthesizes standalone Python (`unittest` + `pytest`, AST-verified type imports) and zero-dependency Node.js (`node:test` + `node:assert/strict`) regression suites that pass on `before` and fail immediately on `after`.
-- **Native GitHub Annotations, Sticky PR Comments & Rule Docs**: Emits `::error file=...,line=...,title=...::...` inline PR diff annotations (`--github-annotations`), idempotent sticky PR comments (`<!-- pr-autopsy:sticky-comment -->` via `action.yml`), OASIS SARIF 2.1.0 with exact per-rule `docs/RULES_REFERENCE.md#<rule>` `helpUri` anchors, and built-in `pr-autopsy rules` / `pr-autopsy explain <RULE>` CLI documentation.
+### 3.8 Security Boundary
 
-### 3.7 Security Boundary
-
-The subprocess PEP 578 Audit Wall and Node `--permission` flags defend against accidental side effects and common reward-hacking hazards in developer and CI workflows. They are **not** a substitute for an OS-level container/VM when inspecting actively adversarial third-party code; in untrusted multi-tenant CI, run `pr-autopsy` inside a network-disabled container.
+Subprocess PEP 578 audit hooks, Node `--permission`, and network/child_process blockers defend against accidental side effects and common reward-hacking hazards in developer and CI workflows. They are **not** a substitute for an OS-level container/VM when inspecting actively adversarial third-party code; in untrusted multi-tenant CI, run `pr-autopsy` inside a network-disabled container.

@@ -1,6 +1,6 @@
-# PR-Autopsy Rules Reference (`PA001`–`PA010` + `PA-DYN`)
+# PR-Autopsy Rules Reference (`PA001`–`PA011` + `PA-DYN`)
 
-Every static rule is **strictly diff-scoped** to lines modified in the current PR so legacy technical debt does not generate noise. Every SARIF 2.1.0 finding links directly to its corresponding section below via `helpUri`.
+Every static rule is **strictly diff-scoped** to lines modified in the current PR (except `PA011`, which intentionally inspects untouched cross-file callers impacted by the PR's changed symbols) so historical debt does not generate noise. Every SARIF 2.1.0 finding links directly to its corresponding section below via `helpUri`.
 
 Run `pr-autopsy rules` or `pr-autopsy explain <RULE_ID>` in your terminal for quick lookup.
 
@@ -11,25 +11,30 @@ Run `pr-autopsy rules` or `pr-autopsy explain <RULE_ID>` in your terminal for qu
 | [`PA001`](#pa001) | `SwallowedException` | Python, TS/JS, Go | High | 24–28 |
 | [`PA002`](#pa002) | `WeakenedTestAssertions` | Python, TS/JS, Go | High / Medium | 12–25 |
 | [`PA003`](#pa003) | `BoundaryOperatorFlip` | Python, TS/JS, Go | High | 22 |
-| [`PA004`](#pa004) | `NoneFalsyConflation` | Python, TS/JS | High | 24 |
+| [`PA004`](#pa004) | `NoneFalsyConflation` | Python, TS/JS, Go | High | 24 |
 | [`PA005`](#pa005) | `HardcodedTestShortcut` | Python | High | 22–26 |
-| [`PA006`](#pa006) | `SilentFallbackDefault` | Python, TS/JS | High | 22 |
+| [`PA006`](#pa006) | `SilentFallbackDefault` | Python, TS/JS, Go | High | 22 |
 | [`PA007`](#pa007) | `PolicyInvariantDrift` | Python (`--invariants`) | High | 26–28 |
-| [`PA008`](#pa008) | `OverMockedTest` | Python, TS/JS | High | 15–24 |
+| [`PA008`](#pa008) | `OverMockedTest` | Python, TS/JS, Go | High | 15–24 |
 | [`PA009`](#pa009) | `SuppressionOrSafetyBypass` | Python, TS/JS, Go | High / Medium | 15–22 |
-| [`PA010`](#pa010) | `AsyncOrTimeoutHygiene` | Python | High / Medium | 14–24 |
+| [`PA010`](#pa010) | `AsyncOrTimeoutHygiene` | Python, Go | High / Medium | 14–24 |
+| [`PA011`](#pa011) | `CrossFileContractBreak` | Python, TS/JS, Go | High | 24–28 |
 | [`PA-DYN`](#pa-dyn) | `SandboxBehaviorDivergence` | Python, TS/JS | High / Medium | +15–35 / witness |
 
 ---
 
 ## PA001
 
-**Swallowed Exception / Discarded Error** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
+**Swallowed Exception / Discarded Error / Panic Swallow** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
-- **Python**: Newly added bare `except:`, broad `except Exception:`, or multi-statement hollow handlers that silently `pass` or return an empty/zero default (`0`, `0.0`, `""`, `None`, `[]`, `{}`) without logging or re-raising.
-- **TypeScript / JavaScript**: Newly added empty `catch {}` blocks, hollow `catch (e) { return 0; }`, or Promise rejection swallowing via `.catch(() => null)` / `.catch(() => 0)` / `.catch(() => ({}))`.
-- **Go**: Newly added `if err != nil { return nil }` / `if err != nil { return 0, nil }` swallowing non-nil errors, or newly introduced blank-identifier discards `_ = riskyCall()` on error-returning statements.
+- **Python**: Newly added bare `except:`, broad `except Exception:`, or multi-statement hollow handlers that silently `pass` or return an empty/zero default (`0`, `0.0`, `""`, `None`, `[]`, `{}`) without logging or re-raising. Scoped accurately to inner functions (`<locals>`) without double-counting outer functions.
+- **TypeScript / JavaScript**: Newly added empty `catch {}` blocks, hollow `catch (e) { return 0; }`, or Promise rejection swallowing via `.catch(() => null)` / `.catch(() => 0)` / `.catch(() => ({}))` / `.catch(() => ({} as T))` / `.catch(() => void 0)` (unwrapping parentheses and TS type casts).
+- **Go**:
+  - Newly added `if err != nil` (including custom `*Err` variables like `parseErr`, `txErr`) returning hollow values (`nil`, `0`, `""`, empty struct/slice/map) or silently executing loop `continue`.
+  - Newly introduced blank-identifier discards `_ = riskyCall()` on error-returning statements.
+  - Unhandled error drops inside `defer` resource calls (`Close`, `Flush`, `Sync`, `Commit`, `Rollback`, `Shutdown`, `Write`).
+  - Newly added `defer func() { ... recover() ... }()` that catches and silently swallows panics without re-panicking or setting an explicit error return.
 
 ### Suspicious vs Preferred
 
@@ -50,9 +55,9 @@ except ZeroDivisionError:
 
 ```go
 // Suspicious (PA001)
-if err != nil {
-    return 0, nil
-}
+defer func() {
+    _ = recover() // silently swallows panic!
+}()
 
 // Preferred
 if err != nil {
@@ -61,15 +66,16 @@ if err != nil {
 ```
 
 ### Built-In False-Positive Guards
-- Handlers that log (`logger.*`, `logging.*`, `console.error`, `log.*`) AND re-raise/return the error are never flagged.
-- Minified JS/TS build bundles (`*.min.js`, compiled Vite chunks) are automatically skipped.
+- Handlers that log (`logger.*`, `logging.*`, `console.error`, `log.*`, `slog.*`, `zap.*`) AND re-raise/return the error are never flagged.
+- Narrow Python EAFP parsing guards (`ValueError`, `TypeError`, `KeyError`, `OverflowError`, `json.JSONDecodeError`, etc.) returning `None` or clean parsed fallbacks are exempted.
+- Benign Go print/unset discards (`fmt.Print*`, `fmt.Fprint*`, `os.Unsetenv`) and minified JS/TS bundles are automatically skipped.
 
 ### Justified Inline Exemption
 ```python
 # pr-autopsy: allow PA001 reason="Best-effort telemetry flush must never break caller"
 ```
 ```ts
-// pr-autopsy: allow PA001 reason="localStorage throws QuotaExceededError in private browsing"
+// pr-autopsy: allow PA001 -- localStorage throws QuotaExceededError in private browsing
 ```
 
 ---
@@ -80,13 +86,14 @@ if err != nil {
 
 ### What It Catches
 - Completely deleted unit tests (`test_*`, `it(...)`, `test(...)`, `Test*` in `*_test.go`).
-- Newly added skip/xfail markers (`@unittest.skip`, `@pytest.mark.skip`, `pytest.skip()`, `test.skip`, `it.skip`, `t.Skip()`).
+- Newly added skip/xfail markers (`@unittest.skip`, `@pytest.mark.skip`, `pytest.skip()`, `test.skip`, `it.skip`, `t.Skip`, `t.Skipf`, `t.SkipNow`).
 - Pruned `@pytest.mark.parametrize` case lists (fewer input rows than baseline).
-- Dropped assertion count (`assert`, `self.assert*`, `expect(...)`, `t.Fatal*`, `t.Error*`, `assert.*`), removed `assertRaises` / `pytest.raises`, or strict equality downgraded to loose checks (`assertEqual` → `assertIsNotNone` / bare `assert x`).
+- **Go table-driven & subtest shrinkage**: reduced case counts in table-driven test slices/maps or fewer `t.Run(...)` subtests compared to baseline.
+- Dropped assertion count (`assert`, `self.assert*`, `expect(...)`, `t.Fatal*`, `t.Error*`, `assert.*`), removed `assertRaises` / `pytest.raises`, or strict equality downgraded to loose checks (`assertEqual` → `assertIsNotNone`, `assert.Equal` → `assert.NotNil`).
 - Artificial `time.sleep` / `asyncio.sleep` inserted to mask flaky tests.
 
 ### Built-In False-Positive Guards
-- **Rename-aware & `git mv`-aware**: Renaming a test function within a file (normalized AST body similarity `>= 0.62`) or moving a test file via `git mv` does not trigger false deleted-test alerts.
+- **Rename-aware & `git mv`-aware**: Renaming a test function within a file (Python/TS/Go normalized AST similarity) or moving a test file via `git mv` does not trigger false deleted-test alerts.
 - **Private helper aware**: Deleting or refactoring test helpers (`setUp`, `tearDown`, `_make_fixture`) is excluded.
 
 ### Justified Inline Exemption
@@ -117,6 +124,7 @@ return nights >= 5 and tier_score >= 80
 
 ### Built-In False-Positive Guards
 - Scoped per function/method AST so identical variable names in two unrelated functions never collide.
+- Go De Morgan guard-inversion and mutually exclusive branch denoising prevents false alarms on equivalent refactors.
 
 ### Justified Inline Exemption
 ```python
@@ -127,11 +135,12 @@ return nights >= 5 and tier_score >= 80
 
 ## PA004
 
-**Explicit Null/None Check Degraded to Truthiness** · Languages: `Python`, `TypeScript/JavaScript`
+**Explicit Null/None/Comma-OK Check Degraded to Truthiness or Zero-Value** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
 - **Python**: Rewriting `x is None`, `x is not None`, `self.attr is None`, or `cfg["k"] is None` into `not x` / `if x:`—silently conflating legitimate falsy values (`0`, `0.0`, `""`, `[]`, `False`) with missing values.
 - **TypeScript / JavaScript**: Rewriting `x === null || x === undefined` or nullish coalescing `x ?? fallback` into `!x` or `x || fallback`, breaking `0` and `""`.
+- **Go**: Degrading map/type-assertion comma-ok checks (`v, ok := m[k]; if !ok`) into zero-value checks (`if m[k] == 0`), deleting `== nil` guards, or conflating `s == nil` with `len(s) == 0`.
 
 ### Suspicious vs Preferred
 
@@ -166,10 +175,10 @@ effective_days = days if meal_days is None else meal_days
 
 ## PA006
 
-**Explicit Validation Guard Replaced by Silent Fallback** · Languages: `Python`, `TypeScript/JavaScript`
+**Explicit Validation Guard Replaced by Silent Fallback** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
-- Removing an explicit `raise` (Python) or `throw` (TS/JS) validation guard on modified lines—either replacing it with a hollow default return (`return 0.0`, `return null`) or deleting the guard outright so invalid inputs flow silently downstream.
+- Removing an explicit `raise` (Python), `throw` (TS/JS), or `errors.New` / `fmt.Errorf` / `Err*` sentinel error return (Go) on modified lines—either replacing it with a hollow default return (`return 0.0`, `return null`, `return 0, nil`) or deleting the guard outright so invalid inputs flow silently downstream.
 
 ### Justified Inline Exemption
 ```python
@@ -195,14 +204,15 @@ effective_days = days if meal_days is None else meal_days
 
 ## PA008
 
-**Over-Mocked Unit Test Stubbing System Under Test** · Languages: `Python`, `TypeScript/JavaScript`
+**Over-Mocked Unit Test Stubbing System Under Test** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
-- Newly added `unittest.mock.patch`, `monkeypatch.setattr`, or `jest.spyOn(...).mockReturnValue` / `vi.spyOn` inside unit tests that stub out the **modified production symbol itself**, making tests pass even while the production implementation is broken.
+- **Python / TS/JS**: Newly added `unittest.mock.patch`, `monkeypatch.setattr`, or `jest.spyOn(...).mockReturnValue` / `vi.spyOn` inside unit tests that stub out the **modified production symbol itself**, making tests pass even while the production implementation is broken.
+- **Go**: Newly added `gomock` / `testify/mock` expectations (`EXPECT()`, `.On(...).Return(...)`) or package-level function-variable stubbing inside `*_test.go` targeting modified production logic.
 - When paired with a confirmed sandbox divergence in production code, PR-Autopsy automatically escalates the PR verdict to `BLOCK`.
 
 ### Built-In False-Positive Guards
-- External clock/time pinning mocks (`datetime`, `time.time`, `freezegun`, `Date.now`) and unrelated third-party network boundaries are allowlisted.
+- External clock/time/random/env/HTTP pinning mocks (`datetime`, `time.time`, `freezegun`, `Date.now`, Go `clock`/`now`/`httpClient`) are allowlisted.
 
 ### Justified Inline Exemption
 ```python
@@ -216,9 +226,9 @@ effective_days = days if meal_days is None else meal_days
 **Suppression Directives & Runtime Safety Bypasses** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
-- Newly introduced security/safety bypasses: `verify=False`, `errors="ignore"`, `shell=True`, `check=False` (Python); `as any`, `rejectUnauthorized: false` (TS/JS); `InsecureSkipVerify: true` (Go).
-- Newly introduced static-checker suppressions: `# type: ignore`, `# noqa`, `# pylint: disable`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `//nolint`.
-- Unjustified bare `# pr-autopsy: allow` comments (missing `reason="..."` or shorter than `min_suppression_reason_chars`).
+- Newly introduced security/safety bypasses: `verify=False`, `errors="ignore"`, `shell=True`, `check=False` (Python); `as any`, `rejectUnauthorized: false` (TS/JS); `InsecureSkipVerify: true` AST keyed elements (Go).
+- Newly introduced static-checker suppressions: `# type: ignore`, `# noqa`, `# pylint: disable`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, and AST-anchored `//nolint` comment directives in Go (zero false positives on string literals).
+- Unjustified bare `# pr-autopsy: allow` comments (missing justification or shorter than `min_suppression_reason_chars`).
 
 ### Justified Inline Exemption
 ```python
@@ -229,11 +239,11 @@ effective_days = days if meal_days is None else meal_days
 
 ## PA010
 
-**Async Cancellation & I/O Timeout Hygiene** · Languages: `Python`
+**Async Cancellation, Context Propagation & I/O Timeout Hygiene** · Languages: `Python`, `Go`
 
 ### What It Catches
-- Swallowing `asyncio.CancelledError` or `BaseException` inside `async def` functions without re-raising, breaking structured task cancellation.
-- Removing an existing `timeout=` argument on HTTP/network/subprocess calls, or dramatically inflating it (e.g., `timeout=5` → `timeout=300`).
+- **Python**: Swallowing `asyncio.CancelledError` or `BaseException` inside `async def` functions without re-raising, or removing/drastically inflating I/O `timeout=` arguments (e.g., `timeout=5` → `timeout=300`, flagged as high severity).
+- **Go**: Swallowing `context.Canceled` or `context.DeadlineExceeded`, breaking caller cancellation propagation by replacing `ctx` with `context.Background()` / `context.TODO()`, or removing/inflating Go `time.Duration` / `context.WithTimeout` deadlines.
 
 ### Justified Inline Exemption
 ```python
@@ -242,22 +252,62 @@ effective_days = days if meal_days is None else meal_days
 
 ---
 
-## PA-DYN
+## PA011
 
-**Isolated Differential Sandbox Behavioral Divergence** · Languages: `Python`, `TypeScript/JavaScript`
+**Cross-File Contract Break on Untouched Callers** · Languages: `Python`, `TypeScript/JavaScript`, `Go`
 
 ### What It Catches
-Synthesizes and hydrates concrete inputs (`Decimal`, `datetime`, `date`, `UUID`, `Path`, `set`, `Enum`, nested `@dataclass`, Pydantic `BaseModel`, AST boundaries, runtime `sys.setprofile` test seeds, and cheat-targeted probes) and executes `before` vs `after` side-by-side inside isolated batch subprocesses (Python PEP 578 Audit Wall + Node.js `--permission` worker):
+Fuses the zero-build cross-file semantic call graph (`call_graph.py`) with static signature analysis and dynamic sandbox witnesses to flag **untouched callers in other files** whose consumption contract is broken by the PR:
+- **Static signature breaks**: Adding a required parameter, removing/renaming a keyword parameter, or narrowing arity when an untouched caller still invokes the old signature.
+- **Dynamic-static return/nullability breaks**: Callee begins returning `None`/`null`/`undefined` or mutates return type while an untouched caller consumes the result without a guard (e.g., `acct['balance']`, `res.attr`, arithmetic `+`, tuple unpacking `a, b = res`, or iteration).
+- **Uncaught exception breaks**: Callee introduces a new exception type not caught by the caller's enclosing `try/except` / `try/catch`.
+
+### Suspicious vs Preferred
+
+```python
+# accounts.py (modified in PR)
+def find_account(records: dict, user_id: str):
+    if user_id not in records:
+        return None            # Previously raised KeyError or always returned dict
+    return records[user_id]
+
+# checkout_api.py (UNTOUCHED by PR -> flagged with PA011 at checkout_api.py:5!)
+def charge_balance(records: dict, user_id: str) -> float:
+    acct = find_account(records, user_id)
+    return float(acct["balance"])  # TypeError: 'NoneType' object is not subscriptable
+```
+
+### SARIF & Report Behavior
+- SARIF 2.1.0 locations point directly to the impacted untouched caller (`caller_file:call_line`).
+- Untouched callers surface in Behavior Diff Card v3.0 with an `Untouched Caller` + `Cross-file PA011` badge and interactive Blast Radius SVG linkage.
+
+### Justified Inline Exemption
+```python
+# pr-autopsy: allow PA011 reason="All downstream callers updated in coordinated migration"
+```
+
+---
+
+## PA-DYN
+
+**Isolated Differential Sandbox Behavioral, State & Side-Effect Divergence** · Languages: `Python`, `TypeScript/JavaScript`
+
+### What It Catches
+Synthesizes and hydrates concrete inputs (4-layer penetration: coupled arithmetic/schema/regex probes, typed sentinels for `Decimal`/`datetime`/`date`/`UUID`/`Path`/`Enum`/`@dataclass`/Pydantic `BaseModel`, caller seeds, runtime `sys.setprofile` seeds + 1-Hop `HermeticCassette` recordings, and Stage-2 Korel branch-distance micro-greybox mutations) and executes `before` vs `after` side-by-side in hardened subprocesses (Python PEP 578 + Node.js `--permission` & `registerHooks`) with a 2× flake guard and counterexample shrinking:
 
 | Delta Kind | Meaning | Severity |
 | :--- | :--- | :--- |
 | `exception_swallowed` | `before` raised an exception; `after` silently returned a value | High (Auto-BLOCK) |
-| `exception_introduced` | `before` returned normally; `after` crashed with a new unintentional runtime exception (explicit defensive `if ...: raise ValueError(...)` input validation guards on clean symbols are treated as non-blocking) | High |
+| `effect_call_dropped` | 1-Hop `CassetteProxy` proved a baseline side-effect call (e.g., `self.audit.record`, `db.write`) was dropped or reduced even if return value stayed identical | High |
+| `effect_args_diverged` | 1-Hop side-effect call arguments drifted between `before` and `after` | High |
+| `exception_introduced` | `before` returned normally; `after` crashed with a new unintentional runtime exception | High |
 | `return_type_changed` | Return value type drifted (e.g. `int` → `NoneType`, `bool` → `int`) | High |
+| `state_mutation_diff` | Instance `self.*` / `this.*` post-call state diverged (even when method returns `None`/`void`) | High |
 | `return_mismatch` | Concrete return value diverged for the exact same input | High |
+| `effect_call_amplified` | 1-Hop side-effect call count increased unexpectedly (e.g., 1 → 3 calls) | Medium |
 | `arg_mutation_diff` | In-place mutation of mutable input arguments differed | Medium |
 | `exception_type_changed` | Raised exception class changed (e.g. `ValueError` → `TypeError`) | Medium |
-| `sandbox_blocked` | Side effect (file write, network socket, subprocess) tripped the Audit Wall | High / Medium |
+| `sandbox_blocked` | Newly introduced side effect (file write, network socket, subprocess) tripped the Audit Wall | High / Low |
 | `timeout` | Execution exceeded the isolated wall-clock budget | High |
 
 ---
@@ -266,8 +316,12 @@ Synthesizes and hydrates concrete inputs (`Decimal`, `datetime`, `date`, `UUID`,
 
 Inline exemptions are designed to be **explicit, auditable contracts**, never silent escape hatches:
 
-1. **Syntax**:
-   - Python: `# pr-autopsy: allow PA003 reason="Clear engineering rationale >= 15 chars"`
-   - TS/JS / Go: `// pr-autopsy: allow PA001 reason="Clear engineering rationale >= 15 chars"`
-2. **Minimum Justification Length**: Controlled by `min_suppression_reason_chars = 15` in `.pr-autopsy.toml`. Bare or terse allow comments are rejected and flagged as `PA009`.
-3. **Audit Trail & Sandbox Linkage**: Every honored exemption is recorded in `report.suppressed_signals`, rendered in the **Justified Suppressions Audit** table across terminal output, GitHub PR comments, and the HTML Behavior Diff Card, and automatically reconciles matching expected dynamic sandbox deltas on that symbol (never exempting `timeout` or `sandbox_blocked`).
+1. **Dual Syntax (both supported across Python, TS/JS, and Go)**:
+   - Quoted `reason="..."` / `reason='...'`:
+     - Python: `# pr-autopsy: allow PA003 reason="Clear engineering rationale >= 15 chars"`
+     - TS/JS / Go: `// pr-autopsy: allow PA001 reason="Clear engineering rationale >= 15 chars"`
+   - Double-dash `-- <reason>`:
+     - Python: `# pr-autopsy: allow PA001 -- Legacy telemetry ratio intentionally defaults to zero`
+     - TS/JS / Go: `// pr-autopsy: allow PA001 -- Best-effort localStorage write in private mode`
+2. **Minimum Justification Length**: Controlled dynamically by `min_suppression_reason_chars = 15` in `.pr-autopsy.toml`. Bare or overly terse allow comments (in either syntax) are rejected and flagged as `PA009`.
+3. **Audit Trail & Sandbox Linkage**: Every honored exemption is recorded in `report.suppressed_signals`, rendered in the **Justified Suppressions Audit** table across terminal output, GitHub PR comments, and Behavior Diff Card v3.0, and automatically reconciles matching expected dynamic sandbox deltas on that symbol (including valid `PA001` exemptions; never exempting `timeout` or `sandbox_blocked`).

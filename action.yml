@@ -26,6 +26,22 @@ inputs:
     description: "Runtime test seed harvesting mode: off | auto | unittest | pytest."
     required: false
     default: "off"
+  ghost-tests:
+    description: "Ghost Test Transplant (`tests@before x code@after`) mode: auto | on | off."
+    required: false
+    default: "auto"
+  budget-seconds:
+    description: "Optional total risk-prioritized execution budget in seconds."
+    required: false
+    default: ""
+  pr-title:
+    description: "Optional PR title for RubFake intent classification (defaults to pull_request.title)."
+    required: false
+    default: ""
+  commit-msg:
+    description: "Optional commit message for RubFake intent classification."
+    required: false
+    default: ""
   invariants-path:
     description: "Optional DriftRadar invariants.v1.json manifest path for PA007 checks."
     required: false
@@ -120,12 +136,26 @@ runs:
           --base "$BASE_REF"
           --head "${{ inputs.head-ref }}"
           --harvest-tests "${{ inputs.harvest-tests }}"
+          --ghost-tests "${{ inputs.ghost-tests }}"
           --sarif "${{ inputs.sarif-file }}"
           --pr-comment "${{ inputs.comment-file }}"
           --html "${{ inputs.html-file }}"
           --json "${{ inputs.json-file }}"
           --github-annotations
         )
+        if [ -n "${{ inputs.budget-seconds }}" ]; then
+          ARGS+=(--budget-seconds "${{ inputs.budget-seconds }}")
+        fi
+        PR_TITLE_VAL="${{ inputs.pr-title }}"
+        if [ -z "$PR_TITLE_VAL" ] && [ -n "${{ github.event.pull_request.title }}" ]; then
+          PR_TITLE_VAL="${{ github.event.pull_request.title }}"
+        fi
+        if [ -n "$PR_TITLE_VAL" ]; then
+          ARGS+=(--pr-title "$PR_TITLE_VAL")
+        fi
+        if [ -n "${{ inputs.commit-msg }}" ]; then
+          ARGS+=(--commit-msg "${{ inputs.commit-msg }}")
+        fi
         if [ -n "${{ inputs.invariants-path }}" ]; then
           ARGS+=(--invariants "${{ inputs.invariants-path }}")
         fi

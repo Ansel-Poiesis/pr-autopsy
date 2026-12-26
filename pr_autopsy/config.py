@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import fnmatch
 import re
-import tomllib
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -39,6 +45,11 @@ class AutopsyConfig(BaseModel):
     enable_audit_wall: bool = True
     enable_ts_sandbox: bool = True
     harvest_tests: str = "off"  # "off" | "auto" | "unittest" | "pytest"
+    ghost_tests: Literal["auto", "on", "off"] = "auto"
+    enable_call_graph: bool = True
+    enable_greybox_fuzz: bool = True
+    per_fn_fuzz_budget_ms: float = Field(default=250.0, ge=10.0, le=10000.0)
+    budget_seconds: float | None = Field(default=None, ge=1.0, le=600.0)
     python_executable: str | None = None
     disabled_rules: list[str] = Field(default_factory=list)
     ignore_paths: list[str] = Field(
@@ -89,6 +100,8 @@ def load_config(root_dir: Path | None, explicit_config: Path | None = None) -> A
     if cfg_path is None:
         return AutopsyConfig()
 
+    if tomllib is None:
+        raise RuntimeError("TOML config parsing requires Python 3.11+ or `tomli` installed.")
     raw = tomllib.loads(cfg_path.read_text(encoding="utf-8-sig"))
     section: dict[str, Any] = raw.get("pr_autopsy", raw) if isinstance(raw, dict) else {}
     return AutopsyConfig.model_validate(section)
@@ -96,7 +109,7 @@ def load_config(root_dir: Path | None, explicit_config: Path | None = None) -> A
 
 def default_config_toml() -> str:
     """Render an annotated default `.pr-autopsy.toml` template."""
-    return """# PR-Autopsy v2.4 configuration
+    return """# PR-Autopsy v3.0 configuration
 # Place this file at the root of your repository.
 
 [pr_autopsy]
@@ -116,6 +129,13 @@ enable_ts_sandbox = true
 
 # Runtime test seed harvesting: "off" | "auto" | "unittest" | "pytest"
 harvest_tests = "off"
+
+# v3.0 verification capabilities
+ghost_tests = "auto"         # "auto" | "on" | "off"
+enable_call_graph = true
+enable_greybox_fuzz = true
+per_fn_fuzz_budget_ms = 250.0
+# budget_seconds = 30.0
 
 # Optional path to target repo virtualenv Python executable (auto-detected if omitted)
 # python_executable = ".venv/bin/python"

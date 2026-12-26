@@ -811,9 +811,12 @@ class TestV2StandaloneCapabilities(unittest.TestCase):
             root / "pr_autopsy" / "_demo_fixture" / "before",
             root / "pr_autopsy" / "_demo_fixture" / "after",
         )
+        from pr_autopsy import __version__
+
         sarif = build_sarif_report(rep)
         driver = sarif["runs"][0]["tool"]["driver"]
-        self.assertEqual(driver["version"], "2.4.0")
+        self.assertEqual(driver["version"], __version__)
+        self.assertEqual(driver["version"], "3.0.0")
         for rule in driver["rules"]:
             self.assertTrue(
                 rule["helpUri"].endswith(f"docs/RULES_REFERENCE.md#{rule['id'].lower()}"),

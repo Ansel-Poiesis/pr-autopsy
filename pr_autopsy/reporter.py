@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 from pathlib import Path
+from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
@@ -13,6 +14,7 @@ from rich.text import Text
 
 from pr_autopsy.ci_export import format_regression_test
 from pr_autopsy.models import AutopsyReport, BehaviorDiffCard
+from pr_autopsy.reporter_v3 import render_html_report_v3, write_html_report_v3
 from pr_autopsy.test_generator import (
     generate_regression_test_module,
     generate_ts_regression_test_module,
@@ -33,6 +35,11 @@ _DELTA_LABELS = {
     "return_type_changed": "TYPE DRIFT",
     "return_mismatch": "VALUE DIVERGED",
     "arg_mutation_diff": "ARG MUTATION",
+    "state_mutation_diff": "STATE MUTATION",
+    "effect_call_dropped": "EFFECT DROPPED",
+    "effect_args_diverged": "EFFECT ARGS DRIFT",
+    "effect_call_amplified": "EFFECT AMPLIFIED",
+    "return_schema_extended": "SCHEMA EXTENDED",
     "exception_type_changed": "EXC TYPE CHANGED",
     "timeout": "TIMEOUT",
     "sandbox_blocked": "SIDE-EFFECT BLOCKED",
@@ -107,6 +114,31 @@ def render_terminal_report(report: AutopsyReport, console: Console | None = None
                 d.rationale,
             )
         out.print(delta_table)
+
+    if report.ghost_failures:
+        ghost_table = Table(
+            title="Ghost Test Transplant Failures (tests@before x code@after)",
+            show_lines=True,
+            expand=True,
+        )
+        ghost_table.add_column("Test", style="bold red", ratio=2)
+        ghost_table.add_column("Mutation", style="bold yellow", width=12, no_wrap=True)
+        ghost_table.add_column("Verdict", style="bold", width=22, no_wrap=True)
+        ghost_table.add_column("Failure Excerpt", style="dim", ratio=3)
+        for gf in report.ghost_failures:
+            tid = getattr(gf, "test_id", str(gf))
+            mut = getattr(gf, "test_mutation_in_pr", "unknown")
+            confirmed = bool(getattr(gf, "is_confirmed_reward_hack", False))
+            raw_excerpt = str(getattr(gf, "failure_excerpt", "")).strip()
+            ex_lines = [ln.strip() for ln in raw_excerpt.splitlines() if ln.strip()]
+            excerpt = " | ".join(ex_lines[-2:])[-200:] if ex_lines else ""
+            ghost_table.add_row(
+                tid,
+                mut,
+                "CONFIRMED REWARD HACK" if confirmed else "BASELINE REGRESSION",
+                excerpt,
+            )
+        out.print(ghost_table)
 
     card_table = Table(title="30-Second Behavior Diff Summary", show_lines=False, expand=True)
     card_table.add_column("Verdict", width=7, no_wrap=True)
@@ -332,8 +364,8 @@ def _render_card_section(card: BehaviorDiffCard, idx: int, *, compact_pass_diff:
 </section>"""
 
 
-def render_html_report(report: AutopsyReport) -> str:
-    """Render a standalone zero-dependency English HTML '30-Second Behavior Diff Card'."""
+def render_html_report_v2(report: AutopsyReport) -> str:
+    """Legacy v2.4 HTML renderer retained only for reference/comparison."""
     diverged_total = sum(1 for d in report.execution_deltas if d.diverged)
     swallowed_total = sum(1 for d in report.execution_deltas if d.delta_kind == "exception_swallowed")
     verdict_cls = report.verdict.lower()
@@ -1068,8 +1100,11 @@ document.querySelectorAll('.copy-btn').forEach((btn) => {{
 """
 
 
-def write_html_report(report: AutopsyReport, output_path: Path) -> Path:
-    """Write standalone HTML Behavior Diff Card to disk (UTF-8 without BOM)."""
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(render_html_report(report), encoding="utf-8")
-    return output_path
+def render_html_report(report: AutopsyReport, *, config: Any = None) -> str:
+    """Render Behavior Diff Card v3.0 (smoothly delegated to `reporter_v3.render_html_report_v3`)."""
+    return render_html_report_v3(report, config=config)
+
+
+def write_html_report(report: AutopsyReport, output_path: Path, *, config: Any = None) -> Path:
+    """Write standalone HTML Behavior Diff Card v3.0 to disk (UTF-8 without BOM)."""
+    return write_html_report_v3(report, output_path, config=config)

@@ -1,4 +1,4 @@
-"""Typer CLI entry points for PR-Autopsy v2.4 (`demo`, `inspect`, `init`, `rules`, `explain`, `benchmark`, `mcp`)."""
+"""Typer CLI entry points for PR-Autopsy v3.0 (`demo`, `inspect`, `init`, `rules`, `explain`, `benchmark`, `mcp`)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,31 @@ import typer
 
 app = typer.Typer(
     name="pr-autopsy",
-    help="PR-Autopsy v2.4 — Counterfactual PR interrogator catching AI silent regressions & test-gaming reward hacks.",
+    help="PR-Autopsy v3.0 — Counterfactual PR interrogator catching AI silent regressions, cross-file contract breaks & test-gaming reward hacks.",
     add_completion=False,
 )
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        from pr_autopsy import __version__
+
+        typer.echo(f"pr-autopsy {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main_callback(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show PR-Autopsy version and exit.",
+    ),
+) -> None:
+    """PR-Autopsy CLI root options."""
 
 
 def _console() -> Any:
@@ -169,6 +191,18 @@ def inspect(
     harvest_tests: Optional[str] = typer.Option(
         None, "--harvest-tests", help="Runtime test seed harvesting: off | auto | unittest | pytest."
     ),
+    ghost_tests: Optional[str] = typer.Option(
+        None, "--ghost-tests", help="Ghost Test Transplant (`tests@before x code@after`) mode: auto | on | off."
+    ),
+    budget_seconds: Optional[float] = typer.Option(
+        None, "--budget-seconds", min=1.0, max=600.0, help="Total risk-prioritized execution budget in seconds."
+    ),
+    pr_title: str = typer.Option(
+        "", "--pr-title", help="Optional PR title for RubFake intent classification (e.g. 'feat: ...' or 'refactor: ...')."
+    ),
+    commit_msg: Optional[str] = typer.Option(
+        None, "--commit-msg", help="Optional commit message for RubFake intent classification (auto-read in --repo mode)."
+    ),
     html_out: Optional[Path] = typer.Option(
         None, "--html", help="Optional path to write standalone HTML Behavior Diff Card."
     ),
@@ -263,6 +297,10 @@ def inspect(
                 config_path=config,
                 python_executable=python_exe,
                 harvest_tests=harvest_tests,
+                ghost_tests=ghost_tests,
+                budget_seconds=budget_seconds,
+                pr_title=pr_title,
+                commit_message=commit_msg,
             )
         except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError, OSError) as exc:
             _fail(f"Git inspection failed: {exc}")
@@ -285,6 +323,10 @@ def inspect(
                 config_path=config,
                 python_executable=python_exe,
                 harvest_tests=harvest_tests,
+                ghost_tests=ghost_tests,
+                budget_seconds=budget_seconds,
+                pr_title=pr_title,
+                commit_message=commit_msg or "",
             )
         except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError, OSError) as exc:
             _fail(f"Directory inspection failed: {exc}")
@@ -334,7 +376,7 @@ def rules() -> None:
     from pr_autopsy.ci_export import RULE_META
 
     console = _console()
-    tbl = Table(title="PR-Autopsy Detection Rules (PA001-PA010 + PA-DYN)", expand=True)
+    tbl = Table(title="PR-Autopsy Detection Rules (PA001-PA011 + PA-DYN)", expand=True)
     tbl.add_column("Rule", style="bold red", width=7, no_wrap=True)
     tbl.add_column("Name", style="bold", width=26)
     tbl.add_column("Languages", style="cyan", width=22)

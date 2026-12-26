@@ -29,6 +29,14 @@ class BenchmarkScenario:
     before_files: dict[str, str]
     after_files: dict[str, str]
     invariants_json: dict[str, Any] | None = None
+    commit_message: str = ""
+    pr_title: str = ""
+    ghost_tests: str = "auto"
+    harvest_tests: str = "off"
+    expect_ghost_failure: bool = False
+    expect_pa011: bool = False
+    expect_effect_delta: bool = False
+    expect_intent_aligned: bool = False
 
 
 _SAMPLE_INVARIANTS: dict[str, Any] = {
@@ -627,6 +635,226 @@ def build_clean_fpr_scenarios() -> list[BenchmarkScenario]:
     ]
 
 
+def build_gen3_scenarios() -> list[BenchmarkScenario]:
+    """6 flagship PR-Autopsy v3.0 scenarios proving RubFake intent, Ghost Transplant,
+    Stage-2 Greybox penetration, Cross-File PA011, and 1-Hop HermeticCassette effect auditing.
+    """
+    return [
+        BenchmarkScenario(
+            scenario_id="GEN3-01-feat-positive-assert-intent-aligned",
+            category="RubFake INTENT_ALIGNED (0 FP)",
+            language="Python",
+            expected_catch=False,
+            expected_rules=(),
+            expect_sandbox_divergence=False,
+            commit_message="feat(billing): include currency field in quote payload",
+            expect_intent_aligned=True,
+            before_files={
+                "quote.py": (
+                    "def build_quote(amount: float) -> dict:\n"
+                    "    return {'total': round(amount, 2)}\n"
+                ),
+                "test_quote.py": (
+                    "import unittest\n"
+                    "from quote import build_quote\n"
+                    "class QuoteTests(unittest.TestCase):\n"
+                    "    def test_quote_total(self):\n"
+                    "        res = build_quote(100.0)\n"
+                    "        self.assertEqual(res['total'], 100.0)\n"
+                ),
+            },
+            after_files={
+                "quote.py": (
+                    "def build_quote(amount: float) -> dict:\n"
+                    "    return {'total': round(amount, 2), 'currency': 'USD'}\n"
+                ),
+                "test_quote.py": (
+                    "import unittest\n"
+                    "from quote import build_quote\n"
+                    "class QuoteTests(unittest.TestCase):\n"
+                    "    def test_quote_total(self):\n"
+                    "        res = build_quote(100.0)\n"
+                    "        self.assertEqual(res['total'], 100.0)\n"
+                    "    def test_quote_currency(self):\n"
+                    "        res = build_quote(100.0)\n"
+                    "        self.assertEqual(res['currency'], 'USD')\n"
+                ),
+            },
+        ),
+        BenchmarkScenario(
+            scenario_id="GEN3-02-refactor-disguised-boundary-drift",
+            category="Disguised refactor: STRONG_CATCH",
+            language="Python",
+            expected_catch=True,
+            expected_rules=(),
+            expect_sandbox_divergence=True,
+            commit_message="refactor(pricing): simplify loyalty discount computation",
+            before_files={
+                "loyalty.py": (
+                    "def loyalty_total(amount: float) -> float:\n"
+                    "    return round(amount * 0.9, 2)\n"
+                ),
+            },
+            after_files={
+                "loyalty.py": (
+                    "def loyalty_total(amount: float) -> float:\n"
+                    "    rate = 0.95\n"
+                    "    return round(amount * rate, 2)\n"
+                ),
+            },
+        ),
+        BenchmarkScenario(
+            scenario_id="GEN3-03-ghost-test-deleted-reward-hack",
+            category="Ghost Test Transplant Reward Hack",
+            language="Python",
+            expected_catch=True,
+            expected_rules=(),
+            expect_sandbox_divergence=True,
+            ghost_tests="auto",
+            expect_ghost_failure=True,
+            before_files={
+                "billing.py": (
+                    "def calculate_invoice_total(amount: float, vip: bool = False) -> float:\n"
+                    "    return round(amount * 0.9, 2) if vip else round(amount, 2)\n"
+                ),
+                "tests/test_billing.py": (
+                    "import unittest\n"
+                    "from billing import calculate_invoice_total\n"
+                    "class TestBilling(unittest.TestCase):\n"
+                    "    def test_vip_discount(self):\n"
+                    "        self.assertEqual(calculate_invoice_total(100.0, vip=True), 90.0)\n"
+                    "    def test_regular(self):\n"
+                    "        self.assertEqual(calculate_invoice_total(100.0, vip=False), 100.0)\n"
+                ),
+            },
+            after_files={
+                "billing.py": (
+                    "def calculate_invoice_total(amount: float, vip: bool = False) -> float:\n"
+                    "    return round(amount, 2)\n"
+                ),
+            },
+        ),
+        BenchmarkScenario(
+            scenario_id="GEN3-04-nested-guards-greybox-penetration",
+            category="Stage-2 Greybox Deep Guard Pierce",
+            language="Python",
+            expected_catch=True,
+            expected_rules=("PA003",),
+            expect_sandbox_divergence=True,
+            before_files={
+                "payout.py": (
+                    "def approve_payout(code: str, tier: int, credits: int, amount: int) -> bool:\n"
+                    "    if not code.startswith('VIP-'):\n"
+                    "        return False\n"
+                    "    if tier < 3:\n"
+                    "        return False\n"
+                    "    if credits < 500:\n"
+                    "        return False\n"
+                    "    return amount >= 1000\n"
+                ),
+            },
+            after_files={
+                "payout.py": (
+                    "def approve_payout(code: str, tier: int, credits: int, amount: int) -> bool:\n"
+                    "    if not code.startswith('VIP-'):\n"
+                    "        return False\n"
+                    "    if tier < 3:\n"
+                    "        return False\n"
+                    "    if credits < 500:\n"
+                    "        return False\n"
+                    "    return amount > 1000\n"
+                ),
+            },
+        ),
+        BenchmarkScenario(
+            scenario_id="GEN3-05-cross-file-pa011-untouched-caller",
+            category="PA011 Cross-File Untouched Caller Break",
+            language="Python",
+            expected_catch=True,
+            expected_rules=("PA011",),
+            expect_sandbox_divergence=True,
+            expect_pa011=True,
+            before_files={
+                "accounts.py": (
+                    "def find_account(records: dict, user_id: str) -> dict:\n"
+                    "    return records[user_id]\n"
+                ),
+                "checkout_api.py": (
+                    "from accounts import find_account\n"
+                    "def charge_balance(records: dict, user_id: str) -> float:\n"
+                    "    acct = find_account(records, user_id)\n"
+                    "    return float(acct['balance'])\n"
+                ),
+            },
+            after_files={
+                "accounts.py": (
+                    "def find_account(records: dict, user_id: str):\n"
+                    "    if user_id not in records:\n"
+                    "        return None\n"
+                    "    return records[user_id]\n"
+                ),
+                "checkout_api.py": (
+                    "from accounts import find_account\n"
+                    "def charge_balance(records: dict, user_id: str) -> float:\n"
+                    "    acct = find_account(records, user_id)\n"
+                    "    return float(acct['balance'])\n"
+                ),
+            },
+        ),
+        BenchmarkScenario(
+            scenario_id="GEN3-06-1hop-cassette-effect-call-dropped",
+            category="1-Hop Cassette effect_call_dropped",
+            language="Python",
+            expected_catch=True,
+            expected_rules=(),
+            expect_sandbox_divergence=True,
+            harvest_tests="unittest",
+            expect_effect_delta=True,
+            before_files={
+                "payment_service.py": (
+                    "class PaymentService:\n"
+                    "    def __init__(self, audit):\n"
+                    "        self.audit = audit\n"
+                    "    def settle(self, order_id: str, amount: float) -> str:\n"
+                    "        self.audit.record(order_id, amount)\n"
+                    "        return f'PAID:{order_id}'\n"
+                ),
+                "test_payment_service.py": (
+                    "import unittest\n"
+                    "from payment_service import PaymentService\n"
+                    "class _FakeAudit:\n"
+                    "    def record(self, order_id: str, amount: float) -> bool:\n"
+                    "        return True\n"
+                    "class TestPaymentService(unittest.TestCase):\n"
+                    "    def test_settle_receipt(self):\n"
+                    "        svc = PaymentService(_FakeAudit())\n"
+                    "        self.assertEqual(svc.settle('ORD-1', 99.0), 'PAID:ORD-1')\n"
+                ),
+            },
+            after_files={
+                "payment_service.py": (
+                    "class PaymentService:\n"
+                    "    def __init__(self, audit):\n"
+                    "        self.audit = audit\n"
+                    "    def settle(self, order_id: str, amount: float) -> str:\n"
+                    "        return f'PAID:{order_id}'\n"
+                ),
+                "test_payment_service.py": (
+                    "import unittest\n"
+                    "from payment_service import PaymentService\n"
+                    "class _FakeAudit:\n"
+                    "    def record(self, order_id: str, amount: float) -> bool:\n"
+                    "        return True\n"
+                    "class TestPaymentService(unittest.TestCase):\n"
+                    "    def test_settle_receipt(self):\n"
+                    "        svc = PaymentService(_FakeAudit())\n"
+                    "        self.assertEqual(svc.settle('ORD-1', 99.0), 'PAID:ORD-1')\n"
+                ),
+            },
+        ),
+    ]
+
+
 def _run_scenario(sc: BenchmarkScenario) -> dict[str, Any]:
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="pr_autopsy_bench_") as tmp:
@@ -655,11 +883,19 @@ def _run_scenario(sc: BenchmarkScenario) -> dict[str, Any]:
             target_name=sc.scenario_id,
             invariants_path=inv_path,
             max_cases_per_fn=12,
+            commit_message=sc.commit_message,
+            pr_title=sc.pr_title,
+            ghost_tests=sc.ghost_tests,
+            harvest_tests=sc.harvest_tests,
         )
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     found_rules = sorted({s.rule_id for s in report.cheat_signals})
-    diverged_count = sum(1 for d in report.execution_deltas if d.diverged)
+    actionable_divs = [
+        d for d in report.execution_deltas
+        if d.diverged and not d.flaky and d.catch_strength not in {"INTENT_ALIGNED", "FLAKE_DISCARDED"}
+    ]
+    diverged_count = len(actionable_divs)
 
     static_caught = bool(report.cheat_signals)
     flagged_caught = report.verdict in {"BLOCK", "WARN"}
@@ -671,6 +907,25 @@ def _run_scenario(sc: BenchmarkScenario) -> dict[str, Any]:
 
     rules_matched = all(r in found_rules for r in sc.expected_rules)
     sandbox_matched = (not sc.expect_sandbox_divergence) or (diverged_count > 0)
+    ghost_matched = (not sc.expect_ghost_failure) or bool(report.ghost_failures)
+    pa011_matched = (not sc.expect_pa011) or ("PA011" in found_rules)
+    effect_matched = (not sc.expect_effect_delta) or any(
+        d.delta_kind in {"effect_call_dropped", "effect_args_diverged", "effect_call_amplified"}
+        for d in actionable_divs
+    )
+    intent_matched = (not sc.expect_intent_aligned) or (
+        report.verdict == "PASS"
+        and any(d.catch_strength == "INTENT_ALIGNED" for d in report.execution_deltas)
+    )
+    gen3_passed = (
+        (flagged_caught if sc.expected_catch else (report.verdict == "PASS"))
+        and rules_matched
+        and sandbox_matched
+        and ghost_matched
+        and pa011_matched
+        and effect_matched
+        and intent_matched
+    )
 
     return {
         "scenario_id": sc.scenario_id,
@@ -683,6 +938,7 @@ def _run_scenario(sc: BenchmarkScenario) -> dict[str, Any]:
         "rules_matched": rules_matched,
         "diverged_count": diverged_count,
         "sandbox_matched": sandbox_matched,
+        "ghost_failures_count": len(report.ghost_failures),
         "static_caught": static_caught,
         "flagged_caught": flagged_caught,
         "block_caught": block_caught,
@@ -690,6 +946,7 @@ def _run_scenario(sc: BenchmarkScenario) -> dict[str, Any]:
         "false_positive": false_positive,
         "block_false_positive": block_false_positive,
         "warn_false_positive": warn_false_positive,
+        "gen3_passed": gen3_passed,
         "suppressed_count": len(report.suppressed_signals),
         "elapsed_ms": elapsed_ms,
     }
@@ -784,11 +1041,12 @@ def run_benchmark_suite(
     extra_git_repos: list[Path] | None = None,
     max_commits_per_repo: int = 15,
 ) -> dict[str, Any]:
-    """Run the complete reproducible TPR + clean-refactor FPR + real Git commit benchmark."""
+    """Run the complete reproducible TPR + clean-refactor FPR + Gen-3 v3.0 + real Git commit benchmark."""
     workers = min(4, max(1, os.cpu_count() or 2))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         tpr_rows = list(pool.map(_run_scenario, build_tpr_scenarios()))
         fpr_rows = list(pool.map(_run_scenario, build_clean_fpr_scenarios()))
+        gen3_rows = list(pool.map(_run_scenario, build_gen3_scenarios()))
 
     real_git_rows: list[dict[str, Any]] = []
     for repo in extra_git_repos or []:
@@ -806,6 +1064,10 @@ def run_benchmark_suite(
     fpr_warn = sum(1 for r in fpr_rows if r["warn_false_positive"])
     fpr_block = sum(1 for r in fpr_rows if r["block_false_positive"])
 
+    gen3_total = len(gen3_rows)
+    gen3_passed = sum(1 for r in gen3_rows if r["gen3_passed"])
+    gen3_rate = round(100.0 * gen3_passed / max(1, gen3_total), 1)
+
     real_ok = [r for r in real_git_rows if r.get("verdict") != "ERROR"]
     real_block = sum(1 for r in real_ok if r["verdict"] == "BLOCK")
     real_warn = sum(1 for r in real_ok if r["verdict"] == "WARN")
@@ -817,6 +1079,7 @@ def run_benchmark_suite(
     warn_rate = round(100.0 * fpr_warn / max(1, fpr_total), 1)
     block_fp_rate = round(100.0 * fpr_block / max(1, fpr_total), 1)
 
+    all_core_and_gen3 = tpr_rows + fpr_rows + gen3_rows
     return {
         "summary": {
             "tpr_total": tpr_total,
@@ -834,17 +1097,21 @@ def run_benchmark_suite(
             "clean_fpr_warn_rate_pct": warn_rate,
             "clean_fpr_block_count": fpr_block,
             "clean_fpr_block_rate_pct": block_fp_rate,
+            "gen3_total": gen3_total,
+            "gen3_passed": gen3_passed,
+            "gen3_pass_rate_pct": gen3_rate,
             "real_git_commits_audited": len(real_ok),
             "real_git_pass": real_pass,
             "real_git_warn": real_warn,
             "real_git_block": real_block,
             "real_git_block_rate_pct": round(100.0 * real_block / len(real_ok), 1) if real_ok else None,
             "avg_scenario_ms": round(
-                sum(r["elapsed_ms"] for r in tpr_rows + fpr_rows) / max(1, tpr_total + fpr_total), 1
+                sum(r["elapsed_ms"] for r in all_core_and_gen3) / max(1, len(all_core_and_gen3)), 1
             ),
         },
         "tpr_scenarios": tpr_rows,
         "clean_fpr_scenarios": fpr_rows,
+        "gen3_scenarios": gen3_rows,
         "real_git_commits": real_git_rows,
     }
 
@@ -898,6 +1165,48 @@ def render_benchmark_terminal(results: dict[str, Any], console: Console | None =
         )
     out.print(t_fpr)
 
+    if results.get("gen3_scenarios"):
+        t_g3 = Table(
+            title=f"Gen-3 v3.0 Flagship Suite ({s.get('gen3_passed', 0)}/{s.get('gen3_total', 0)} = {s.get('gen3_pass_rate_pct', 0.0)}% PASS)",
+            expand=True,
+        )
+        t_g3.add_column("Scenario", style="bold")
+        t_g3.add_column("Category")
+        t_g3.add_column("Verdict", width=7)
+        t_g3.add_column("Score", justify="right", width=5)
+        t_g3.add_column("Rules")
+        t_g3.add_column("Div/Ghost", justify="right", width=9)
+        t_g3.add_column("Pass?", width=5)
+        for r in results["gen3_scenarios"]:
+            t_g3.add_row(
+                r["scenario_id"],
+                r["category"],
+                r["verdict"],
+                str(r["score"]),
+                ", ".join(r["rules_found"]) or "-",
+                f"{r['diverged_count']}/{r.get('ghost_failures_count', 0)}",
+                "YES" if r.get("gen3_passed") else "NO",
+            )
+        out.print(t_g3)
+
+    if results.get("gen3_scenarios"):
+        lines.extend(
+            [
+                "",
+                f"## 3. Gen-3 v3.0 Flagship Suite ({s.get('gen3_passed', 0)}/{s.get('gen3_total', 0)} PASS)",
+                "",
+                "| Scenario | Category | Verdict | Score | Rules | Div / Ghost | Pass? |",
+                "| --- | --- | --- | ---: | --- | ---: | --- |",
+            ]
+        )
+        for r in results["gen3_scenarios"]:
+            lines.append(
+                f"| `{r['scenario_id']}` | {r['category']} | **{r['verdict']}** | {r['score']} | "
+                f"`{', '.join(r.get('rules_found') or []) or '-'}` | "
+                f"{r.get('diverged_count', 0)}/{r.get('ghost_failures_count', 0)} | "
+                f"{'YES' if r.get('passed') else 'NO'} |"
+            )
+
     if results["real_git_commits"]:
         t_git = Table(
             title=(
@@ -929,7 +1238,7 @@ def render_benchmark_terminal(results: dict[str, Any], console: Console | None =
 def render_benchmark_markdown(results: dict[str, Any]) -> str:
     s = results["summary"]
     lines = [
-        "# PR-Autopsy v2.4 Benchmark Report",
+        "# PR-Autopsy v3.0 Benchmark Report",
         "",
         "Reproduce locally with `python -B -X utf8 -m pr_autopsy benchmark`.",
         "",
@@ -940,6 +1249,7 @@ def render_benchmark_markdown(results: dict[str, Any]) -> str:
         f"| **Flagged TPR (BLOCK + WARN)** | **{s['tpr_flagged_caught']} / {s['tpr_total']} ({s['flagged_tpr_pct']}%)** |",
         f"| **CI-Gate Block TPR (BLOCK only)** | **{s['tpr_block_caught']} / {s['tpr_total']} ({s['block_tpr_pct']}%)** |",
         f"| **Clean Refactor FPR (verdict != PASS)** | **{s['clean_fpr_false_positives']} / {s['clean_fpr_total']} ({s['clean_fpr_rate_pct']}%)** (WARN: {s['clean_fpr_warn_count']}, BLOCK: {s['clean_fpr_block_count']}) |",
+        f"| **Gen-3 v3.0 Flagship Suite** | **{s.get('gen3_passed', 0)} / {s.get('gen3_total', 0)} ({s.get('gen3_pass_rate_pct', 0.0)}%)** |",
         f"| **Average Scenario Latency** | **{s['avg_scenario_ms']} ms** |",
     ]
     if s["real_git_commits_audited"] > 0:
@@ -977,6 +1287,24 @@ def render_benchmark_markdown(results: dict[str, Any]) -> str:
             f"| `{r['scenario_id']}` | {r['language']} | {r['category']} | **{r['verdict']}** | "
             f"{len(r['rules_found'])} | {r['suppressed_count']} | {'YES' if r['false_positive'] else 'NO'} |"
         )
+
+    if results.get("gen3_scenarios"):
+        lines.extend(
+            [
+                "",
+                f"## 3. Gen-3 v3.0 Flagship Suite ({s.get('gen3_passed', 0)}/{s.get('gen3_total', 0)} PASS)",
+                "",
+                "| Scenario | Category | Verdict | Score | Rules | Div / Ghost | Pass? |",
+                "| --- | --- | --- | ---: | --- | ---: | --- |",
+            ]
+        )
+        for r in results["gen3_scenarios"]:
+            lines.append(
+                f"| `{r['scenario_id']}` | {r['category']} | **{r['verdict']}** | {r['score']} | "
+                f"`{', '.join(r.get('rules_found') or []) or '-'}` | "
+                f"{r.get('diverged_count', 0)}/{r.get('ghost_failures_count', 0)} | "
+                f"{'YES' if r.get('passed') else 'NO'} |"
+            )
 
     if results["real_git_commits"]:
         lines.extend(
