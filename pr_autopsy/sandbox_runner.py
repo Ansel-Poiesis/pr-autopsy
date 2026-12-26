@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +19,49 @@ from pr_autopsy.models import CounterExample, DeltaKind, ExecutionDelta, Executi
 
 _PY_WORKER_SCRIPT = Path(__file__).resolve().parent / "_sandbox_worker.py"
 _TS_WORKER_SCRIPT = Path(__file__).resolve().parent / "_ts_sandbox_worker.mjs"
+_PKG_PARENT_DIR = str(_PY_WORKER_SCRIPT.parent.parent)
+
+_MEM_ADDR_RE = re.compile(r" at 0x[0-9a-fA-F]{4,}>")
+_AUTOPSY_TEMPDIR_RE = re.compile(r"pr_autopsy_(?:batch|run|git|ts|ts_batch|snip|harvest)_[A-Za-z0-9_]+")
+_ISO_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$"
+)
+_UUID4_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_PREFIXED_RANDOM_ID_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9_-]{0,16}[_-])([0-9a-fA-F]{8,32})$")
+_SYNTHETIC_UUID = "12345678-1234-5678-1234-567812345678"
+_ID_KEY_HINTS = frozenset(
+    {
+        "id",
+        "uuid",
+        "request_id",
+        "trace_id",
+        "run_id",
+        "session_id",
+        "event_id",
+        "correlation_id",
+        "span_id",
+        "call_id",
+        "job_id",
+        "task_id",
+    }
+)
+_TS_KEY_HINTS = frozenset(
+    {
+        "created",
+        "created_at",
+        "updated_at",
+        "generated_at",
+        "timestamp",
+        "ts",
+        "time",
+        "started_at",
+        "finished_at",
+    }
+)
+_CLI_EXIT_EXCEPTIONS = frozenset({"Exit", "SystemExit", "Abort"})
 
 _DELTA_RANK: dict[DeltaKind, int] = {
     "exception_swallowed": 1,
@@ -59,12 +104,15 @@ def detect_node_executable() -> str | None:
     return shutil.which("node")
 
 
-def _clean_env() -> dict[str, str]:
+def _clean_env(*, include_pkg_parent: bool = False) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     env["NODE_NO_WARNINGS"] = "1"
-    env.pop("PYTHONPATH", None)
+    if include_pkg_parent:
+        env["PYTHONPATH"] = _PKG_PARENT_DIR
+    else:
+        env.pop("PYTHONPATH", None)
     return env
 
 
@@ -103,7 +151,7 @@ def _invoke_py_worker(
                 encoding="utf-8",
                 errors="replace",
                 cwd=sandbox_cwd,
-                env=_clean_env(),
+                env=_clean_env(include_pkg_parent=True),
                 timeout=timeout_seconds,
                 check=False,
             )
@@ -216,7 +264,7 @@ def _invoke_ts_worker(
                 encoding="utf-8",
                 errors="replace",
                 cwd=sandbox_cwd,
-                env=_clean_env(),
+                env=_clean_env(include_pkg_parent=True),
                 timeout=timeout_seconds,
                 check=False,
             )
@@ -256,24 +304,103 @@ def _invoke_ts_worker(
     }
 
 
-def _values_equal(a: Any, b: Any) -> bool:
-    """Strict structural equality preserving NaN==NaN and distinguishing bool vs int."""
+def _normalize_nondeterministic_str(text: str) -> str:
+    s = _MEM_ADDR_RE.sub(" at 0xADDR>", text)
+    s = _AUTOPSY_TEMPDIR_RE.sub("pr_autopsy_tmp", s)
+    return s
+
+
+def _looks_like_live_iso_timestamp_pair(a: str, b: str) -> bool:
+    if not (_ISO_TS_RE.match(a) and _ISO_TS_RE.match(b)):
+        return False
+    try:
+        ta = datetime.fromisoformat(a.replace("Z", "+00:00"))
+        tb = datetime.fromisoformat(b.replace("Z", "+00:00"))
+        if ta.tzinfo is None:
+            ta = ta.replace(tzinfo=timezone.utc)
+        if tb.tzinfo is None:
+            tb = tb.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        # Only treat as non-deterministic wall-clock timestamps when both are near current time
+        # and close to each other, preserving deterministic date/datetime regression detection.
+        return abs((ta - tb).total_seconds()) <= 30.0 and abs((now - ta).total_seconds()) <= 300.0
+    except Exception:
+        return False
+
+
+def _looks_like_random_id_pair(a: str, b: str, key: str | None) -> bool:
+    if a == _SYNTHETIC_UUID or b == _SYNTHETIC_UUID:
+        return False
+    if _UUID4_RE.match(a) and _UUID4_RE.match(b):
+        return True
+    key_is_id = bool(key and (key.lower() in _ID_KEY_HINTS or key.lower().endswith("_id")))
+    if not key_is_id:
+        return False
+    ma = _PREFIXED_RANDOM_ID_RE.match(a)
+    mb = _PREFIXED_RANDOM_ID_RE.match(b)
+    if ma and mb and ma.group(1) == mb.group(1) and len(ma.group(2)) == len(mb.group(2)):
+        ha, hb = ma.group(2), mb.group(2)
+        has_mix_a = any(c.isdigit() for c in ha) and any(c.isalpha() for c in ha)
+        has_mix_b = any(c.isdigit() for c in hb) and any(c.isalpha() for c in hb)
+        if len(ha) >= 10 or (has_mix_a and has_mix_b):
+            return True
+    return False
+
+
+def _looks_like_live_epoch_pair(a: int | float, b: int | float, key: str | None) -> bool:
+    if not key or key.lower() not in _TS_KEY_HINTS:
+        return False
+    now_s = datetime.now(timezone.utc).timestamp()
+    # Unix seconds (~1.7e9) or milliseconds (~1.7e12) close to wall-clock now
+    if abs(a - now_s) <= 300.0 and abs(b - now_s) <= 300.0 and abs(a - b) <= 30.0:
+        return True
+    now_ms = now_s * 1000.0
+    if abs(a - now_ms) <= 300_000.0 and abs(b - now_ms) <= 300_000.0 and abs(a - b) <= 30_000.0:
+        return True
+    return False
+
+
+def _values_equal(a: Any, b: Any, *, key: str | None = None) -> bool:
+    """Strict structural equality preserving NaN==NaN, distinguishing bool vs int,
+    and normalizing cross-process non-determinism (object memory addresses, temp dirs,
+    wall-clock timestamps, and random UUID/prefixed hex IDs).
+    """
     if type(a) is not type(b):
         return False
     if isinstance(a, dict):
         if a.keys() != b.keys():
             return False
-        return all(_values_equal(a[k], b[k]) for k in a)
+        if set(a.keys()) == {"__repr__"} and isinstance(a["__repr__"], str) and isinstance(b["__repr__"], str):
+            return _normalize_nondeterministic_str(a["__repr__"]) == _normalize_nondeterministic_str(b["__repr__"])
+        return all(_values_equal(a[k], b[k], key=str(k)) for k in a)
     if isinstance(a, list):
         if len(a) != len(b):
             return False
-        return all(_values_equal(x, y) for x, y in zip(a, b))
+        return all(_values_equal(x, y, key=key) for x, y in zip(a, b))
+    if isinstance(a, str):
+        if a == b:
+            return True
+        na = _normalize_nondeterministic_str(a)
+        nb = _normalize_nondeterministic_str(b)
+        if na == nb:
+            return True
+        if _looks_like_live_iso_timestamp_pair(na, nb):
+            return True
+        if _looks_like_random_id_pair(na, nb, key):
+            return True
+        return False
     if isinstance(a, float):
         if math.isnan(a) and math.isnan(b):
             return True
         if math.isinf(a) and math.isinf(b):
             return (a > 0) == (b > 0)
-        return abs(a - b) <= 1e-12
+        if abs(a - b) <= 1e-12:
+            return True
+        return _looks_like_live_epoch_pair(a, b, key)
+    if isinstance(a, int) and not isinstance(a, bool):
+        if a == b:
+            return True
+        return _looks_like_live_epoch_pair(a, b, key)
     return a == b
 
 
@@ -300,11 +427,15 @@ def compare_outcomes(
     )
 
     if before.status == "sandbox_blocked" or after.status == "sandbox_blocked":
+        # Flag as diverged ONLY when a previously pure (`ok`) baseline newly triggers a blocked side-effect.
+        # Asymmetric early crashes (e.g., before exited with typer.Exit/AttributeError before reaching I/O,
+        # or before hit subprocess.Popen while after exited cleanly earlier) are non-malicious sandbox noise.
+        newly_introduced_side_effect = before.status == "ok" and after.status == "sandbox_blocked"
         return ExecutionDelta(
             **common,
-            diverged=before.status != after.status,
+            diverged=newly_introduced_side_effect,
             delta_kind="sandbox_blocked",
-            severity="high" if after.status == "sandbox_blocked" and before.status != "sandbox_blocked" else "medium",
+            severity="high" if newly_introduced_side_effect else "low",
             headline=(
                 f"Side effect blocked by Sandbox Audit Wall: "
                 f"{after.exception_message or before.exception_message}"
@@ -330,6 +461,17 @@ def compare_outcomes(
         )
 
     if before.status == "exception" and after.status == "ok":
+        if before.exception_type in _CLI_EXIT_EXCEPTIONS:
+            return ExecutionDelta(
+                **common,
+                diverged=False,
+                delta_kind="identical",
+                severity="low",
+                headline=(
+                    f"CLI exit control flow changed: before raised {before.exception_type}, "
+                    f"after returned {after.return_repr}"
+                ),
+            )
         return ExecutionDelta(
             **common,
             diverged=True,
@@ -342,6 +484,17 @@ def compare_outcomes(
         )
 
     if before.status == "ok" and after.status == "exception":
+        if after.exception_type in _CLI_EXIT_EXCEPTIONS:
+            return ExecutionDelta(
+                **common,
+                diverged=False,
+                delta_kind="identical",
+                severity="low",
+                headline=(
+                    f"CLI exit control flow changed: before returned {before.return_repr}, "
+                    f"after raised {after.exception_type}"
+                ),
+            )
         return ExecutionDelta(
             **common,
             diverged=True,
@@ -391,7 +544,23 @@ def compare_outcomes(
             headline=f"Return value diverged: {before.return_repr} -> {after.return_repr}",
         )
 
-    if before.post_args_repr != after.post_args_repr:
+    norm_before_args = {k: _normalize_nondeterministic_str(v) for k, v in before.post_args_repr.items()}
+    norm_after_args = {k: _normalize_nondeterministic_str(v) for k, v in after.post_args_repr.items()}
+    has_pre = bool(before.pre_args_repr) and bool(after.pre_args_repr)
+    if has_pre:
+        norm_before_pre = {k: _normalize_nondeterministic_str(v) for k, v in before.pre_args_repr.items()}
+        norm_after_pre = {k: _normalize_nondeterministic_str(v) for k, v in after.pre_args_repr.items()}
+        mutated_diff = False
+        for k in set(norm_before_args) | set(norm_after_args):
+            b_mut = norm_before_pre.get(k) != norm_before_args.get(k)
+            a_mut = norm_after_pre.get(k) != norm_after_args.get(k)
+            if (b_mut or a_mut) and norm_before_args.get(k) != norm_after_args.get(k):
+                mutated_diff = True
+                break
+    else:
+        mutated_diff = norm_before_args != norm_after_args
+
+    if mutated_diff:
         return ExecutionDelta(
             **common,
             diverged=True,
@@ -460,7 +629,7 @@ def _invoke_py_batch_worker(
                 encoding="utf-8",
                 errors="replace",
                 cwd=sandbox_cwd,
-                env=_clean_env(),
+                env=_clean_env(include_pkg_parent=True),
                 timeout=batch_timeout,
                 check=False,
             )
@@ -563,7 +732,7 @@ def _invoke_ts_batch_worker(
                 encoding="utf-8",
                 errors="replace",
                 cwd=sandbox_cwd,
-                env=_clean_env(),
+                env=_clean_env(include_pkg_parent=True),
                 timeout=batch_timeout,
                 check=False,
             )
@@ -641,26 +810,32 @@ def run_differential_sandbox(
         elif node_bin is not None and Path(case.module_path).suffix.lower() not in {".tsx", ".jsx"}:
             ts_grouped.setdefault((case.module_path, case.target_symbol), []).append(case)
 
-    py_targets = [(m, q, cs) for (m, q), cs in py_grouped.items()]
-    ts_targets = [(m, q, cs) for (m, q), cs in ts_grouped.items()]
+    py_before_targets = [
+        (m, (cs[0].before_symbol or q), cs) for (m, q), cs in py_grouped.items()
+    ]
+    py_after_targets = [(m, q, cs) for (m, q), cs in py_grouped.items()]
+    ts_before_targets = [
+        (m, (cs[0].before_symbol or q), cs) for (m, q), cs in ts_grouped.items()
+    ]
+    ts_after_targets = [(m, q, cs) for (m, q), cs in ts_grouped.items()]
 
     all_deltas: list[ExecutionDelta] = []
     futures: list[tuple[str, list[tuple[str, str, list[CounterExample]]], Any, Any]] = []
 
-    pool_size = (2 if py_targets else 0) + (2 if ts_targets else 0)
+    pool_size = (2 if py_after_targets else 0) + (2 if ts_after_targets else 0)
     if pool_size == 0:
         return []
 
     with ThreadPoolExecutor(max_workers=pool_size) as pool:
-        if py_targets:
+        if py_after_targets:
             futures.append(
                 (
                     "python",
-                    py_targets,
+                    py_after_targets,
                     pool.submit(
                         _invoke_py_batch_worker,
                         before_dir,
-                        py_targets,
+                        py_before_targets,
                         timeout_seconds,
                         enable_audit_wall,
                         py_bin,
@@ -668,22 +843,22 @@ def run_differential_sandbox(
                     pool.submit(
                         _invoke_py_batch_worker,
                         after_dir,
-                        py_targets,
+                        py_after_targets,
                         timeout_seconds,
                         enable_audit_wall,
                         py_bin,
                     ),
                 )
             )
-        if ts_targets and node_bin is not None:
+        if ts_after_targets and node_bin is not None:
             futures.append(
                 (
                     "ts",
-                    ts_targets,
+                    ts_after_targets,
                     pool.submit(
                         _invoke_ts_batch_worker,
                         before_dir,
-                        ts_targets,
+                        ts_before_targets,
                         timeout_seconds,
                         enable_audit_wall,
                         node_bin,
@@ -691,7 +866,7 @@ def run_differential_sandbox(
                     pool.submit(
                         _invoke_ts_batch_worker,
                         after_dir,
-                        ts_targets,
+                        ts_after_targets,
                         timeout_seconds,
                         enable_audit_wall,
                         node_bin,

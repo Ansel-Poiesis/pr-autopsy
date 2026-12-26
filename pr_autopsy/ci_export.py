@@ -161,6 +161,13 @@ def _fingerprint(*parts: str) -> str:
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
+def _minimal_divergent_deltas(report: AutopsyReport) -> list[ExecutionDelta]:
+    """Return the deduplicated Minimum Witness Set across cards (fallback to raw diverged deltas)."""
+    if report.cards:
+        return [d for card in report.cards for d in card.divergent_deltas]
+    return [d for d in report.execution_deltas if d.diverged]
+
+
 def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
     rules = [
         {
@@ -212,9 +219,7 @@ def build_sarif_report(report: AutopsyReport) -> dict[str, Any]:
             }
         )
 
-    for delta in report.execution_deltas:
-        if not delta.diverged:
-            continue
+    for delta in _minimal_divergent_deltas(report):
         start_ln = fn_start_lines.get((delta.module_path, delta.target_symbol), 1)
         uri = delta.module_path.replace("\\", "/").lstrip("/")
         results.append(
@@ -279,7 +284,7 @@ def write_sarif_report(report: AutopsyReport, out_path: Path) -> Path:
 
 def render_pr_comment_markdown(report: AutopsyReport) -> str:
     """Render a concise, high-signal English GitHub PR Comment summary."""
-    divergent = [d for d in report.execution_deltas if d.diverged]
+    divergent = _minimal_divergent_deltas(report)
     lines: list[str] = [
         STICKY_COMMENT_MARKER,
         f"## PR-Autopsy Verdict: **{report.verdict}** (Silent-Lie Score `{report.silent_lie_score}/100`)",
@@ -366,9 +371,7 @@ def render_github_annotations(report: AutopsyReport) -> str:
         msg = _escape_gha_msg(f"{sig.summary}. {sig.explanation}")
         out_lines.append(f"::{level} file={file_p},line={max(1, sig.line)},title={title}::{msg}")
 
-    for delta in report.execution_deltas:
-        if not delta.diverged:
-            continue
+    for delta in _minimal_divergent_deltas(report):
         level = "error" if delta.severity == "high" else "warning"
         file_p = _escape_gha_prop(delta.module_path.replace("\\", "/"))
         ln = max(1, fn_lines.get((delta.module_path, delta.target_symbol), 1))

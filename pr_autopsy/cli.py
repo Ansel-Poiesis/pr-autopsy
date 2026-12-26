@@ -226,41 +226,70 @@ def inspect(
     )
 
     console = _console()
+    err_console = None
+    def _fail(msg: str) -> None:
+        nonlocal err_console
+        if err_console is None:
+            from rich.console import Console
+            err_console = Console(stderr=True, width=120 if not sys.stderr.isatty() else None)
+        err_console.print(f"[bold red]{msg}[/bold red]")
+        raise typer.Exit(code=1)
+
+    if config is not None and not config.is_file():
+        _fail(f"Config file not found: {config}")
+    if invariants is not None and not invariants.is_file():
+        _fail(f"Invariants manifest not found: {invariants}")
+
     ts_flag = False if no_ts_sandbox else None
     if working_tree:
         repo = repo or Path(".")
         base = "HEAD" if base == "HEAD~1" else base
         head = "WORKTREE"
     if repo is not None:
-        report = inspect_git_repo(
-            repo,
-            base_ref=base,
-            head_ref=head,
-            max_cases_per_fn=max_cases,
-            timeout_seconds=timeout,
-            enable_ts_sandbox=ts_flag,
-            use_llm=use_llm,
-            invariants_path=invariants,
-            config_path=config,
-            python_executable=python_exe,
-            harvest_tests=harvest_tests,
-        )
-    elif before is not None and after is not None:
-        report = inspect_directories(
-            before,
-            after,
-            max_cases_per_fn=max_cases,
-            timeout_seconds=timeout,
-            enable_ts_sandbox=ts_flag,
-            use_llm=use_llm,
-            invariants_path=invariants,
-            config_path=config,
-            python_executable=python_exe,
-            harvest_tests=harvest_tests,
-        )
+        if not repo.exists():
+            _fail(f"Repository path does not exist: {repo}")
+        if not repo.is_dir():
+            _fail(f"Repository path is not a directory: {repo}")
+        try:
+            report = inspect_git_repo(
+                repo,
+                base_ref=base,
+                head_ref=head,
+                max_cases_per_fn=max_cases,
+                timeout_seconds=timeout,
+                enable_ts_sandbox=ts_flag,
+                use_llm=use_llm,
+                invariants_path=invariants,
+                config_path=config,
+                python_executable=python_exe,
+                harvest_tests=harvest_tests,
+            )
+        except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError, OSError) as exc:
+            _fail(f"Git inspection failed: {exc}")
+    elif before is not None or after is not None:
+        if before is None or after is None:
+            _fail("Both --before DIR and --after DIR must be provided together.")
+        if not before.exists() or not before.is_dir():
+            _fail(f"Baseline directory (--before) does not exist or is not a directory: {before}")
+        if not after.exists() or not after.is_dir():
+            _fail(f"Target directory (--after) does not exist or is not a directory: {after}")
+        try:
+            report = inspect_directories(
+                before,
+                after,
+                max_cases_per_fn=max_cases,
+                timeout_seconds=timeout,
+                enable_ts_sandbox=ts_flag,
+                use_llm=use_llm,
+                invariants_path=invariants,
+                config_path=config,
+                python_executable=python_exe,
+                harvest_tests=harvest_tests,
+            )
+        except (FileNotFoundError, NotADirectoryError, ValueError, RuntimeError, OSError) as exc:
+            _fail(f"Directory inspection failed: {exc}")
     else:
-        console.print("[bold red]Specify either (--before DIR --after DIR) or (--repo DIR --base REF --head REF).[/bold red]")
-        raise typer.Exit(code=1)
+        _fail("Specify either (--before DIR --after DIR) or (--repo DIR --base REF --head REF).")
 
     render_terminal_report(report, console=console)
 

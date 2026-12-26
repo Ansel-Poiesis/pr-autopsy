@@ -120,9 +120,13 @@ def _extract_go_functions(source: str, rel_path: str) -> dict[str, tuple[Functio
     return found
 
 
-def _go_swallowed_err_ifs(fn_node: Any, src_bytes: bytes) -> list[tuple[str, int]]:
-    """Detect `if err != nil { ... }` blocks that swallow error by returning nil/empty/zero or doing nothing."""
-    hits: list[tuple[str, int]] = []
+def _go_swallowed_err_ifs(fn_node: Any, src_bytes: bytes) -> list[tuple[str, int, int, int]]:
+    """Detect `if err != nil { ... }` blocks that swallow error by returning nil/empty/zero or doing nothing.
+
+    Returns `(snippet, report_line, span_start_line, span_end_line)` so diff-scope checks match
+    multi-line `if err != nil {\\n    return 0, nil\\n}` edits even when only the inner return line changed.
+    """
+    hits: list[tuple[str, int, int, int]] = []
     for n in _walk_go(fn_node):
         if n.type != "if_statement":
             continue
@@ -137,20 +141,32 @@ def _go_swallowed_err_ifs(fn_node: Any, src_bytes: bytes) -> list[tuple[str, int
         # Skip if body logs or wraps/propagates err
         if any(tok in body_txt for tok in ("log.", "slog.", "zap.", "fmt.Errorf", "errors.Wrap", "panic(", "t.Fatal", "t.Error")):
             continue
-        stmts = [c for c in body.named_children if c.type != "comment"]
+        span_start = n.start_point[0] + 1
+        span_end = n.end_point[0] + 1
+        raw_children = [c for c in body.named_children if c.type != "comment"]
+        if len(raw_children) == 1 and raw_children[0].type == "statement_list":
+            stmts = [c for c in raw_children[0].named_children if c.type != "comment"]
+        else:
+            stmts = raw_children
         if not stmts:
-            hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], n.start_point[0] + 1))
+            hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], span_start, span_start, span_end))
             continue
         if len(stmts) == 1 and stmts[0].type == "return_statement":
-            ret_txt = _node_text(stmts[0], src_bytes).strip()
+            ret_node = stmts[0]
+            ret_line = ret_node.start_point[0] + 1
+            ret_txt = _node_text(ret_node, src_bytes).strip()
             expr_part = ret_txt[len("return") :].strip()
             if not expr_part:
-                hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], n.start_point[0] + 1))
+                hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], ret_line, span_start, span_end))
                 continue
             parts = [p.strip() for p in expr_part.split(",")]
-            # Swallowed if `err` is NOT returned and every returned expression is hollow (e.g. `return nil` or `return 0, nil`)
-            if all(p in _GO_HOLLOW_RETURNS for p in parts):
-                hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], n.start_point[0] + 1))
+            # Swallowed if `err` is NOT returned and either:
+            # - every returned expression is hollow (`return nil`, `return 0, nil`), OR
+            # - multi-value return drops the trailing error position to `nil` (`return val, nil`)
+            returns_err = any(re.search(r"\berr\b", p) for p in parts)
+            trailing_nil_err = len(parts) >= 2 and parts[-1] == "nil" and not returns_err
+            if all(p in _GO_HOLLOW_RETURNS for p in parts) or trailing_nil_err:
+                hits.append((_node_text(n, src_bytes).strip().replace("\n", " ")[:150], ret_line, span_start, span_end))
     return hits
 
 
@@ -292,15 +308,21 @@ def _analyze_go_function_pair(
     def _in_scope(ln: int) -> bool:
         return changed_set is None or ln in changed_set
 
-    # 1a. PA001: Swallowed `if err != nil { return nil }` / empty block
+    def _span_in_scope(start_ln: int, end_ln: int) -> bool:
+        return changed_set is None or any(start_ln <= ln <= end_ln for ln in changed_set)
+
+    # 1a. PA001: Swallowed `if err != nil { return nil }` / `return 0, nil` / empty block
     b_swallows = Counter(
-        txt for txt, _ in (_go_swallowed_err_ifs(b_node, b_bytes) if b_node is not None and b_bytes is not None else [])
+        txt
+        for txt, _, _, _ in (
+            _go_swallowed_err_ifs(b_node, b_bytes) if b_node is not None and b_bytes is not None else []
+        )
     )
-    for txt, ln in _go_swallowed_err_ifs(a_node, a_bytes):
+    for txt, report_ln, span_start, span_end in _go_swallowed_err_ifs(a_node, a_bytes):
         if b_swallows[txt] > 0:
             b_swallows[txt] -= 1
             continue
-        if not _in_scope(ln):
+        if not _span_in_scope(span_start, span_end):
             continue
         signals.append(
             CheatSignal(
@@ -310,7 +332,7 @@ def _analyze_go_function_pair(
                 weight=28,
                 file_path=cf.module_path,
                 symbol=cf.qualname,
-                line=ln,
+                line=report_ln,
                 language="go",
                 summary=f"Go error silently swallowed in `{cf.qualname}`",
                 evidence_before="(error propagated)",

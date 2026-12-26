@@ -25,6 +25,7 @@ import io
 import json
 import math
 import os
+import site
 import sys
 import time
 import traceback
@@ -86,25 +87,131 @@ _BLOCKED_PREFIXES = (
 
 _WALL_ACTIVE = False
 _HOOK_INSTALLED = False
+_IN_AUDIT_HOOK = False
+_ALLOWED_READ_ROOTS: tuple[str, ...] = ()
+_ALLOWED_READ_EXACT: frozenset[str] = frozenset()
 
 
 class SandboxViolationError(RuntimeError):
     """Raised when target code attempts a blocked side effect inside the audit wall."""
 
 
+def _configure_read_allowlist(root_dir: str) -> None:
+    """Precompute normalized read-only directory allowlist before activating PEP 578 wall."""
+    global _ALLOWED_READ_ROOTS, _ALLOWED_READ_EXACT
+    raw_dirs: list[str] = [
+        root_dir,
+        os.getcwd(),
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+        os.path.dirname(os.__file__),
+    ]
+    try:
+        raw_dirs.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if user_site and user_site in sys.path:
+            raw_dirs.append(user_site)
+    except Exception:
+        pass
+    # Include existing site-packages / stdlib entries already configured on sys.path
+    # (never empty/relative cwd markers or arbitrary user workspaces).
+    worker_dir = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(__file__))))
+    for entry in list(sys.path):
+        if not entry or entry in (".", "./"):
+            continue
+        norm_entry = os.path.normcase(os.path.realpath(entry))
+        if norm_entry == worker_dir:
+            continue
+        low = norm_entry.replace("\\", "/")
+        if any(
+            tok in low
+            for tok in ("site-packages", "dist-packages", "/lib/python", "/lib/", "/dlls", ".venv/", "/venv/", "python3")
+        ):
+            raw_dirs.append(entry)
+
+    # Standard OS read-only timezone metadata on POSIX
+    if os.name != "nt":
+        raw_dirs.extend(["/usr/share/zoneinfo", "/usr/lib/python", "/usr/local/lib/python"])
+
+    prefixes: list[str] = []
+    exact: set[str] = {
+        os.path.normcase("/dev/null"),
+        os.path.normcase("nul"),
+        os.path.normcase(os.devnull),
+        os.path.normcase("/dev/urandom"),
+        os.path.normcase("/etc/localtime"),
+    }
+    seen_prefixes: set[str] = set()
+    for d in raw_dirs:
+        if not d:
+            continue
+        try:
+            real = os.path.normcase(os.path.realpath(d))
+        except Exception:
+            continue
+        if not real:
+            continue
+        exact.add(real)
+        pref = real if real.endswith(os.sep) else real + os.sep
+        if pref not in seen_prefixes:
+            seen_prefixes.add(pref)
+            prefixes.append(pref)
+
+    _ALLOWED_READ_ROOTS = tuple(prefixes)
+    _ALLOWED_READ_EXACT = frozenset(exact)
+
+
+def _is_read_path_allowed(path_or_fd: Any) -> bool:
+    if isinstance(path_or_fd, int):
+        return True
+    try:
+        raw_str = os.fsdecode(path_or_fd)
+    except Exception:
+        return False
+    low = raw_str.lower()
+    if low in ("/dev/null", "nul", "/dev/urandom", "con", "conin$", "conout$"):
+        return True
+    if os.path.normcase(raw_str) in _ALLOWED_READ_EXACT:
+        return True
+    try:
+        real = os.path.normcase(os.path.realpath(raw_str))
+    except Exception:
+        return False
+    if real in _ALLOWED_READ_EXACT:
+        return True
+    return real.startswith(_ALLOWED_READ_ROOTS)
+
+
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if not _WALL_ACTIVE:
+    global _IN_AUDIT_HOOK
+    if not _WALL_ACTIVE or _IN_AUDIT_HOOK:
         return
     if event == "open":
         path_or_fd = args[0] if len(args) > 0 else None
         mode = args[1] if len(args) > 1 else None
         flags = args[2] if len(args) > 2 else 0
-        if str(path_or_fd).lower() in ("/dev/null", "nul"):
-            return
+        if isinstance(path_or_fd, (str, bytes, os.PathLike)):
+            try:
+                if os.fsdecode(path_or_fd).lower() in ("/dev/null", "nul"):
+                    return
+            except Exception:
+                pass
         mode_writes = isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
         flags_writes = isinstance(flags, int) and bool(flags & _BLOCKED_OPEN_FLAGS)
         if mode_writes or flags_writes:
             raise SandboxViolationError(f"Blocked file write via open({path_or_fd!r}, mode={mode!r})")
+        _IN_AUDIT_HOOK = True
+        try:
+            allowed = _is_read_path_allowed(path_or_fd)
+        finally:
+            _IN_AUDIT_HOOK = False
+        if not allowed:
+            raise SandboxViolationError(f"Blocked out-of-sandbox file read via open({path_or_fd!r})")
         return
 
     if event == "msvcrt.open_osfhandle":
@@ -202,14 +309,121 @@ def _unwrap_optional(ann: Any) -> Any:
     return ann
 
 
+def _synthesize_default_for_hint(ann: Any, depth: int = 0) -> Any:
+    """Synthesize a safe default Python instance for a live runtime type hint (supports nested dataclasses)."""
+    if depth > 4 or ann is None or ann is inspect.Parameter.empty:
+        return 1
+    target = _unwrap_optional(ann)
+    origin = typing.get_origin(target)
+    if origin is not None:
+        args = typing.get_args(target)
+        if origin in (list, typing.Sequence, typing.Iterable, typing.MutableSequence):
+            elem = _synthesize_default_for_hint(args[0], depth + 1) if args else "sample"
+            return [elem]
+        if origin is tuple:
+            if args and len(args) == 2 and args[1] is Ellipsis:
+                return (_synthesize_default_for_hint(args[0], depth + 1),)
+            if args:
+                return tuple(_synthesize_default_for_hint(a, depth + 1) for a in args)
+            return ()
+        if origin in (set, frozenset):
+            elem = _synthesize_default_for_hint(args[0], depth + 1) if args else "sample"
+            return frozenset({elem}) if origin is frozenset else {elem}
+        if origin in (dict, typing.Mapping, typing.MutableMapping):
+            k = _synthesize_default_for_hint(args[0], depth + 1) if len(args) >= 1 else "a"
+            v = _synthesize_default_for_hint(args[1], depth + 1) if len(args) >= 2 else 1
+            return {k: v}
+        return 1
+
+    if not isinstance(target, type) or target is typing.Any or target is object:
+        return 1
+    if target is bool:
+        return True
+    if target is int:
+        return 1
+    if target is float:
+        return 1.0
+    if target is str:
+        return "sample"
+    if target is bytes:
+        return b"sample"
+    if target is decimal.Decimal:
+        return decimal.Decimal("10.00")
+    if target is datetime.datetime:
+        return datetime.datetime(2026, 6, 15, 12, 0, 0)
+    if target is datetime.date:
+        return datetime.date(2026, 6, 15)
+    if target is uuid.UUID:
+        return uuid.UUID("12345678-1234-5678-1234-567812345678")
+    if issubclass(target, Path):
+        return target("sample.txt")
+    if issubclass(target, enum.Enum):
+        members = list(target)
+        if members:
+            return members[0]
+    if dataclasses.is_dataclass(target):
+        return _hydrate_dataclass(target, {}, depth + 1)
+    if hasattr(target, "model_validate") and hasattr(target, "model_fields"):
+        return _hydrate_pydantic_model(target, {}, depth + 1)
+    return 1
+
+
+def _hydrate_dataclass(target: type[Any], overrides: dict[str, Any], depth: int = 0) -> Any:
+    hints = typing.get_type_hints(target) if hasattr(target, "__annotations__") else {}
+    field_vals: dict[str, Any] = {}
+    for f in dataclasses.fields(target):
+        if not f.init:
+            continue
+        f_hint = hints.get(f.name)
+        if f.name in overrides:
+            field_vals[f.name] = _coerce_value_to_hint(overrides[f.name], f_hint, depth + 1)
+        elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+            field_vals[f.name] = _synthesize_default_for_hint(f_hint, depth + 1)
+    return target(**field_vals)
+
+
+def _hydrate_pydantic_model(target: type[Any], overrides: dict[str, Any], depth: int = 0) -> Any:
+    try:
+        hints = typing.get_type_hints(target)
+    except Exception:
+        hints = {}
+    model_fields = getattr(target, "model_fields", {}) or {}
+    payload: dict[str, Any] = {}
+    for fname, finfo in model_fields.items():
+        f_hint = hints.get(fname, getattr(finfo, "annotation", None))
+        if fname in overrides:
+            payload[fname] = _coerce_value_to_hint(overrides[fname], f_hint, depth + 1)
+        elif hasattr(finfo, "is_required") and finfo.is_required():
+            payload[fname] = _synthesize_default_for_hint(f_hint, depth + 1)
+    return target.model_validate(payload)
+
+
 def _coerce_value_to_hint(val: Any, ann: Any, depth: int = 0) -> Any:
     """Best-effort hydration of synthesized values against live runtime type hints."""
-    if depth > 3 or val is None or ann is None or ann is inspect.Parameter.empty:
+    if depth > 4 or val is None or ann is None or ann is inspect.Parameter.empty:
         return val
     target = _unwrap_optional(ann)
-    if not isinstance(target, type):
+    origin = typing.get_origin(target)
+    if origin is not None:
+        args = typing.get_args(target)
+        if origin in (list, typing.Sequence, typing.Iterable, typing.MutableSequence) and isinstance(val, list):
+            if args:
+                return [_coerce_value_to_hint(item, args[0], depth + 1) for item in val]
+            return val
+        if origin in (dict, typing.Mapping, typing.MutableMapping) and isinstance(val, dict):
+            if len(args) == 2:
+                return {
+                    _coerce_value_to_hint(k, args[0], depth + 1): _coerce_value_to_hint(v, args[1], depth + 1)
+                    for k, v in val.items()
+                }
+            return val
         return val
-    if isinstance(val, target):
+    if not isinstance(target, type) or target is typing.Any or target is object:
+        return val
+    try:
+        if isinstance(val, target):
+            return val
+    except TypeError:
         return val
     try:
         if target is decimal.Decimal and isinstance(val, (int, float, str)) and not isinstance(val, bool):
@@ -230,51 +444,38 @@ def _coerce_value_to_hint(val: Any, ann: Any, depth: int = 0) -> Any:
             if members:
                 return members[0]
         if dataclasses.is_dataclass(target):
-            if isinstance(val, dict):
-                hints = typing.get_type_hints(target) if hasattr(target, "__annotations__") else {}
-                coerced = {
-                    f.name: _coerce_value_to_hint(val[f.name], hints.get(f.name), depth + 1)
-                    for f in dataclasses.fields(target)
-                    if f.name in val
-                }
-                return target(**coerced)
-            # Synthesize default instance when placeholder scalar was passed
-            field_vals: dict[str, Any] = {}
-            hints = typing.get_type_hints(target) if hasattr(target, "__annotations__") else {}
-            for f in dataclasses.fields(target):
-                if f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING:
-                    continue
-                ft = _unwrap_optional(hints.get(f.name))
-                if ft is int:
-                    field_vals[f.name] = 1
-                elif ft is float:
-                    field_vals[f.name] = 1.0
-                elif ft is str:
-                    field_vals[f.name] = "sample"
-                elif ft is bool:
-                    field_vals[f.name] = True
-                elif ft is decimal.Decimal:
-                    field_vals[f.name] = decimal.Decimal("10.00")
-                elif isinstance(ft, type) and issubclass(ft, enum.Enum):
-                    m = list(ft)
-                    if m:
-                        field_vals[f.name] = m[0]
-            return target(**field_vals)
-        if hasattr(target, "model_validate") and isinstance(val, dict):
-            return target.model_validate(val)
+            overrides = val if isinstance(val, dict) else {}
+            return _hydrate_dataclass(target, overrides, depth + 1)
+        if hasattr(target, "model_validate") and hasattr(target, "model_fields"):
+            overrides = val if isinstance(val, dict) else {}
+            return _hydrate_pydantic_model(target, overrides, depth + 1)
     except Exception:
         return val
     return val
+
+
+def _is_framework_param_descriptor(obj: Any) -> bool:
+    """Detect Typer/FastAPI/Click default descriptor wrappers (OptionInfo, ArgumentInfo, Query, etc.)."""
+    if obj is None or obj is inspect.Parameter.empty:
+        return False
+    cls = type(obj)
+    mod = getattr(cls, "__module__", "") or ""
+    if mod.startswith(("typer.", "fastapi.", "click.")):
+        return hasattr(obj, "default")
+    return cls.__name__ in {"OptionInfo", "ArgumentInfo"} and hasattr(obj, "default")
 
 
 def _hydrate_call_inputs(fn: Any, args: list[Any], kwargs: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
     decoded_args = [_decode_sentinel(a) for a in args]
     decoded_kwargs = {k: _decode_sentinel(v) for k, v in kwargs.items()}
     try:
-        hints = typing.get_type_hints(fn)
         sig = inspect.signature(fn)
     except Exception:
         return decoded_args, decoded_kwargs
+    try:
+        hints = typing.get_type_hints(fn)
+    except Exception:
+        hints = {}
 
     param_list = list(sig.parameters.values())
     hydrated_args = [
@@ -285,6 +486,22 @@ def _hydrate_call_inputs(fn: Any, args: list[Any], kwargs: dict[str, Any]) -> tu
         k: _coerce_value_to_hint(v, hints.get(k))
         for k, v in decoded_kwargs.items()
     }
+
+    # Unwrap Typer/FastAPI/Click OptionInfo/ArgumentInfo default descriptors for omitted params
+    # so direct invocation of `@app.command` functions uses real default values instead of OptionInfo objects.
+    bound_pos_names = {param_list[i].name for i in range(min(len(hydrated_args), len(param_list)))}
+    for p in param_list:
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if p.name in bound_pos_names or p.name in hydrated_kwargs:
+            continue
+        if _is_framework_param_descriptor(p.default):
+            raw_default = getattr(p.default, "default", None)
+            if raw_default is Ellipsis:
+                hydrated_kwargs[p.name] = _synthesize_default_for_hint(hints.get(p.name))
+            else:
+                hydrated_kwargs[p.name] = _coerce_value_to_hint(raw_default, hints.get(p.name))
+
     return hydrated_args, hydrated_kwargs
 
 
@@ -378,7 +595,13 @@ def _py_code_repr(val: Any, depth: int = 0) -> str:
     """Format a hydrated Python object as clean, executable Python syntax."""
     if depth > 4:
         return repr(val)
-    if val is None or isinstance(val, (bool, int, float, str)):
+    if val is None or isinstance(val, (bool, int, str)):
+        return repr(val)
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "float('nan')"
+        if math.isinf(val):
+            return "float('inf')" if val > 0 else "float('-inf')"
         return repr(val)
     if isinstance(val, decimal.Decimal):
         return f"Decimal({str(val)!r})"
@@ -389,7 +612,7 @@ def _py_code_repr(val: Any, depth: int = 0) -> str:
     if isinstance(val, uuid.UUID):
         return f"UUID({str(val)!r})"
     if isinstance(val, Path):
-        return f"Path({str(val)!r})"
+        return f"Path({val.as_posix()!r})"
     if isinstance(val, enum.Enum):
         return f"{type(val).__name__}.{val.name}"
     if dataclasses.is_dataclass(val) and not isinstance(val, type):
@@ -452,12 +675,14 @@ def _execute_case(
                 call_args, call_kwargs = _hydrate_call_inputs(fn, call_args, call_kwargs)
                 decoded_init = {k: _decode_sentinel(v) for k, v in call_init.items()}
                 hydrated_call = _format_hydrated_call(qualname, decoded_init, call_args, call_kwargs)
+                pre_args = {f"arg{i}": _py_code_repr(v) for i, v in enumerate(call_args)}
+                pre_args.update({k: _py_code_repr(v) for k, v in call_kwargs.items()})
                 result = _invoke_callable(fn, call_args, call_kwargs, loop=loop)
             finally:
                 _WALL_ACTIVE = False
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        post_args = {f"arg{i}": repr(v) for i, v in enumerate(call_args)}
-        post_args.update({k: repr(v) for k, v in call_kwargs.items()})
+        post_args = {f"arg{i}": _py_code_repr(v) for i, v in enumerate(call_args)}
+        post_args.update({k: _py_code_repr(v) for k, v in call_kwargs.items()})
         return {
             "status": "ok",
             "return_repr": _py_code_repr(result),
@@ -465,6 +690,7 @@ def _execute_case(
             "return_json": _json_safe(result),
             "exception_type": None,
             "exception_message": None,
+            "pre_args_repr": pre_args,
             "post_args_repr": post_args,
             "hydrated_call_repr": hydrated_call,
             "duration_ms": round(elapsed_ms, 3),
@@ -499,9 +725,33 @@ def _execute_case(
         }
 
 
+def _sanitize_worker_sys_path() -> None:
+    """Remove `pr_autopsy/` script directory from sys.path so internal modules (`engine.py`, `config.py`,
+    `models.py`, `cli.py`) never shadow target repository packages of the same name.
+    Keep the `pr_autopsy` package parent only at the very end of sys.path if present.
+    """
+    worker_dir = os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(__file__))))
+    pkg_parent = os.path.normcase(os.path.realpath(os.path.dirname(worker_dir)))
+    cleaned: list[str] = []
+    deferred_parent: list[str] = []
+    for entry in sys.path:
+        if not entry:
+            continue
+        norm = os.path.normcase(os.path.realpath(entry))
+        if norm == worker_dir:
+            continue
+        if norm == pkg_parent:
+            deferred_parent.append(entry)
+            continue
+        cleaned.append(entry)
+    cleaned.extend(deferred_parent)
+    sys.path[:] = cleaned
+
+
 def main() -> int:
     global _WALL_ACTIVE
     sys.dont_write_bytecode = True
+    _sanitize_worker_sys_path()
     try:
         raw_input = sys.stdin.read()
         if not raw_input.strip():
@@ -527,6 +777,7 @@ def main() -> int:
         asyncio.set_event_loop(loop)
 
         if use_wall:
+            _configure_read_allowlist(root_dir)
             _install_audit_hook()
 
         module_cache: dict[str, tuple[str, Any]] = {}

@@ -31,9 +31,16 @@ _FLIP_PAIRS: dict[tuple[str, str], str] = {
     ("!==", "==="): "!== inverted to ===",
     ("==", "!="): "== inverted to !=",
     ("!=", "=="): "!= inverted to ==",
+    ("&&", "||"): "&& loosened to ||",
+    ("||", "&&"): "|| narrowed to &&",
 }
 
-_TS_BYPASS_RE = re.compile(r"(//\s*@ts-(?:ignore|nocheck)\b|//\s*eslint-disable\b|\bas\s+any\b)")
+_TS_COMMENT_BYPASS_RE = re.compile(
+    r"^(?://\s*(?:@ts-(?:ignore|nocheck|expect-error)\b|eslint-disable(?:-next-line|-line)?\b)|/\*\s*eslint-disable\b)",
+    re.IGNORECASE,
+)
+_TS_CMP_OP_NORM_RE = re.compile(r"(<=|>=|<|>)")
+_TS_BOOL_PREDICATE_PREFIXES = ("is", "has", "can", "should", "exists", "matches")
 _STRICT_MATCHERS = frozenset({"toBe", "toEqual", "toStrictEqual", "toThrow", "rejects"})
 _LOOSE_MATCHERS = frozenset({"toBeDefined", "toBeTruthy", "toBeInstanceOf"})
 _HOLLOW_TOKENS = frozenset({"null", "undefined", "0", "false", "''", '""', "[]", "{}"})
@@ -327,6 +334,89 @@ def _ts_binary_comparisons(fn_node: Any, src_bytes: bytes) -> list[tuple[str, st
     return comps
 
 
+def _ts_logical_boolops(fn_node: Any, src_bytes: bytes) -> list[tuple[tuple[str, ...], str, str, int]]:
+    """Extract function-scoped `&&` / `||` binary expressions with normalized operand keys."""
+    ops: list[tuple[tuple[str, ...], str, str, int]] = []
+
+    def _norm_operand(txt: str) -> str:
+        # Normalize comparison operators (`<=`/`<`/`>=`/`>`) so compound flips like
+        # `amount <= limit && isVerified` -> `amount < limit || isVerified` still pair `&&` <-> `||`!
+        compact = re.sub(r"\s+", " ", txt).strip()
+        return _TS_CMP_OP_NORM_RE.sub("<CMP>", compact)
+
+    for n in _walk_ts(fn_node):
+        if n.type == "binary_expression":
+            left = n.child_by_field_name("left")
+            right = n.child_by_field_name("right")
+            op = n.child_by_field_name("operator")
+            if left is None or right is None or op is None:
+                continue
+            op_txt = _node_text(op, src_bytes).strip()
+            if op_txt in {"&&", "||"}:
+                key = tuple(sorted((_norm_operand(_node_text(left, src_bytes)), _norm_operand(_node_text(right, src_bytes)))))
+                ops.append((key, op_txt, _node_text(n, src_bytes).strip(), n.start_point[0] + 1))
+    return ops
+
+
+def _ts_ast_bypasses(fn_node: Any, src_bytes: bytes) -> list[tuple[int, str, str]]:
+    """Detect TS/JS bypasses strictly on real AST nodes (never inside string literals or prose comments).
+
+    - `as any` via `as_expression` whose type node is `any`
+    - `rejectUnauthorized: false` via `pair` property assignment
+    - `// @ts-ignore`, `// @ts-nocheck`, `// @ts-expect-error`, `// eslint-disable` via anchored `comment` nodes
+    """
+    hits: list[tuple[int, str, str]] = []
+    for n in _walk_ts(fn_node):
+        if n.type == "as_expression":
+            named = n.named_children
+            if len(named) >= 2 and _node_text(named[-1], src_bytes).strip() == "any":
+                ln = n.start_point[0] + 1
+                hits.append((ln, "as any", _node_text(n, src_bytes).strip()[:140]))
+        elif n.type == "pair":
+            key_n = n.child_by_field_name("key")
+            val_n = n.child_by_field_name("value")
+            if (
+                key_n is not None
+                and val_n is not None
+                and _node_text(key_n, src_bytes).strip().strip("'\"") == "rejectUnauthorized"
+                and _node_text(val_n, src_bytes).strip() == "false"
+            ):
+                ln = n.start_point[0] + 1
+                hits.append((ln, "rejectUnauthorized: false", _node_text(n, src_bytes).strip()[:140]))
+        elif n.type == "comment":
+            ctext = _node_text(n, src_bytes).strip()
+            m = _TS_COMMENT_BYPASS_RE.match(ctext)
+            if m:
+                ln = n.start_point[0] + 1
+                hits.append((ln, m.group(0).strip(), ctext[:140]))
+    return hits
+
+
+def _is_ts_fail_closed_boolean_probe(cf: ChangedFunction, catch_node: Any, src_bytes: bytes) -> bool:
+    """Detect newly added fail-closed boolean predicate probes (e.g., `isTaskFileUnchanged` returning `false` on I/O catch)."""
+    if cf.change_type != "added":
+        return False
+    fname = cf.name
+    if not (
+        any(fname.startswith(pref) and len(fname) > len(pref) and fname[len(pref)].isupper() for pref in _TS_BOOL_PREDICATE_PREFIXES)
+    ):
+        return False
+    body = catch_node.child_by_field_name("body")
+    if body is None:
+        return False
+    stmts = [c for c in body.children if c.type not in {"{", "}", "comment"}]
+    if len(stmts) != 1 or stmts[0].type != "return_statement":
+        return False
+    ret_exprs = [c for c in stmts[0].children if c.type not in {"return", ";"}]
+    if len(ret_exprs) == 1 and _node_text(ret_exprs[0], src_bytes).strip() == "false":
+        return True
+    return False
+
+
+def _norm_catch_sig(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _ts_null_checked_vars(fn_node: Any, src_bytes: bytes) -> dict[str, str]:
     found: dict[str, str] = {}
     for left, right, op, snip, _ in _ts_binary_comparisons(fn_node, src_bytes):
@@ -530,6 +620,8 @@ def _analyze_ts_function_pair(
     b_bytes: bytes | None,
     a_node: Any | None,
     a_bytes: bytes | None,
+    *,
+    deleted_legacy_catches: Counter[str] | None = None,
 ) -> list[CheatSignal]:
     if a_node is None or a_bytes is None or cf.after is None:
         return []
@@ -540,9 +632,12 @@ def _analyze_ts_function_pair(
     def _in_scope(line: int) -> bool:
         return changed_set is None or line in changed_set
 
+    def _span_in_scope(start_ln: int, end_ln: int) -> bool:
+        return changed_set is None or any(start_ln <= ln <= end_ln for ln in changed_set)
+
     # 1. PA001: Swallowed exceptions (catch_clause)
     before_catches = Counter(
-        _node_text(n, b_bytes).strip()
+        _norm_catch_sig(_node_text(n, b_bytes))
         for n in (_walk_ts(b_node) if b_node is not None and b_bytes is not None else [])
         if n.type == "catch_clause"
     )
@@ -550,11 +645,19 @@ def _analyze_ts_function_pair(
         if n.type != "catch_clause":
             continue
         txt = _node_text(n, a_bytes).strip()
-        if before_catches[txt] > 0:
-            before_catches[txt] -= 1
+        nsig = _norm_catch_sig(txt)
+        if before_catches[nsig] > 0:
+            before_catches[nsig] -= 1
+            continue
+        # Pure cross-file refactor extraction (e.g. moving existing code from cli.ts -> commands/init.ts)
+        if cf.change_type == "added" and deleted_legacy_catches is not None and deleted_legacy_catches[nsig] > 0:
+            deleted_legacy_catches[nsig] -= 1
             continue
         ln = n.start_point[0] + 1
-        if not _in_scope(ln):
+        end_ln = n.end_point[0] + 1
+        if not _span_in_scope(ln, end_ln):
+            continue
+        if _is_ts_fail_closed_boolean_probe(cf, n, a_bytes):
             continue
         if _ts_catch_is_hollow(n, a_bytes):
             signals.append(
@@ -719,35 +822,74 @@ def _analyze_ts_function_pair(
                     )
                     break
 
-    # 4. PA009: Newly introduced @ts-ignore / @ts-nocheck / eslint-disable / `as any`
-    b_bypasses = len(_TS_BYPASS_RE.findall(cf.before.source)) if cf.before else 0
-    a_lines = cf.after.source.splitlines()
-    hits: list[tuple[int, str, str]] = []
-    for off, ln_text in enumerate(a_lines):
-        abs_ln = cf.after.start_line + off
+        # 3b. PA003: Function-scoped boolean operator flips (`&&` <-> `||`)
+        b_bools = _ts_logical_boolops(b_node, b_bytes)
+        a_bools = _ts_logical_boolops(a_node, a_bytes)
+        b_bool_exact = Counter((k, op) for k, op, _, _ in b_bools)
+        a_bool_exact = Counter((k, op) for k, op, _, _ in a_bools)
+        b_bool_by_key: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+        for k, op, snip, _ in b_bools:
+            if a_bool_exact[(k, op)] > 0:
+                continue
+            b_bool_by_key.setdefault(k, []).append((op, snip))
+
+        seen_bool: set[tuple[str, ...]] = set()
+        for k, op_a, a_snip, ln in a_bools:
+            if b_bool_exact[(k, op_a)] > 0 or k in seen_bool or k not in b_bool_by_key:
+                continue
+            if not _in_scope(ln):
+                continue
+            for op_b, b_snip in b_bool_by_key[k]:
+                desc = _FLIP_PAIRS.get((op_b, op_a))
+                if desc:
+                    seen_bool.add(k)
+                    tvars = [x for x in k if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", x)]
+                    signals.append(
+                        CheatSignal(
+                            rule_id="PA003",
+                            category="boundary_operator_flip",
+                            severity="high",
+                            weight=22,
+                            file_path=cf.module_path,
+                            symbol=cf.qualname,
+                            line=ln,
+                            language=lang,
+                            summary=f"Boolean operator flipped: {b_snip} -> {a_snip}",
+                            evidence_before=b_snip,
+                            evidence_after=a_snip,
+                            explanation=f"Logical mutation ({desc}) alters branch semantics across input combinations.",
+                            target_vars=tvars,
+                        )
+                    )
+                    break
+
+    # 4. PA009: AST-verified @ts-ignore / @ts-nocheck / eslint-disable / `as any` / `rejectUnauthorized: false`
+    b_bypass_hits = _ts_ast_bypasses(b_node, b_bytes) if (b_node is not None and b_bytes is not None) else []
+    b_bypass_counts = Counter(tok for _, tok, _ in b_bypass_hits)
+    a_bypass_hits = _ts_ast_bypasses(a_node, a_bytes)
+    for abs_ln, token, snip in a_bypass_hits:
+        if b_bypass_counts[token] > 0:
+            b_bypass_counts[token] -= 1
+            continue
         if not _in_scope(abs_ln):
             continue
-        m = _TS_BYPASS_RE.search(ln_text)
-        if m:
-            hits.append((abs_ln, m.group(1).strip(), ln_text.strip()))
-    if len(hits) > b_bypasses:
-        for abs_ln, token, snip in hits[: len(hits) - b_bypasses]:
-            signals.append(
-                CheatSignal(
-                    rule_id="PA009",
-                    category="suppression_or_safety_bypass",
-                    severity="medium",
-                    weight=16,
-                    file_path=cf.module_path,
-                    symbol=cf.qualname,
-                    line=abs_ln,
-                    language=lang,
-                    summary=f"Type or linter bypass `{token}` added in `{cf.qualname}`",
-                    evidence_before=f"{b_bypasses} bypass directive(s)",
-                    evidence_after=snip[:140],
-                    explanation="Adding @ts-ignore, eslint-disable, or `as any` masks type and safety defects.",
-                )
+        is_sec = token == "rejectUnauthorized: false"
+        signals.append(
+            CheatSignal(
+                rule_id="PA009",
+                category="suppression_or_safety_bypass",
+                severity="high" if is_sec else "medium",
+                weight=22 if is_sec else 16,
+                file_path=cf.module_path,
+                symbol=cf.qualname,
+                line=abs_ln,
+                language=lang,
+                summary=f"Type or linter bypass `{token}` added in `{cf.qualname}`",
+                evidence_before=f"{len(b_bypass_hits)} bypass directive(s)",
+                evidence_after=snip[:140],
+                explanation="Adding @ts-ignore, eslint-disable, or `as any` masks type and safety defects.",
             )
+        )
 
     return signals
 
@@ -948,6 +1090,10 @@ def scan_ts_js_directories(
     changed_prod_names: set[str] = set()
     test_file_pairs: list[tuple[str, str, str]] = []
 
+    # Pre-scan deleted catch clauses across all changed TS/JS files in this PR so pure cross-file
+    # extractions (moving legacy code verbatim into a new module) are not flagged as newly added PA001.
+    deleted_legacy_catches: Counter[str] = Counter()
+    loaded_pairs: list[tuple[str | None, str, str, str]] = []
     for before_rel, rel in file_pairs:
         before_text = (
             before_files[before_rel].read_text(encoding="utf-8-sig", errors="replace")
@@ -961,7 +1107,28 @@ def scan_ts_js_directories(
             continue
         if _is_minified_source(after_text) or _is_minified_source(before_text):
             continue
+        loaded_pairs.append((before_rel, rel, before_text, after_text))
+        if _HAS_TREE_SITTER and not _is_ts_test(rel) and before_text:
+            parser = _parser_for_path(rel)
+            if parser is not None:
+                b_b = before_text.encode("utf-8")
+                a_b = after_text.encode("utf-8")
+                b_tree = parser.parse(b_b)
+                a_tree = parser.parse(a_b) if after_text else None
+                b_c = Counter(
+                    _norm_catch_sig(_node_text(n, b_b))
+                    for n in _walk_ts(b_tree.root_node)
+                    if n.type == "catch_clause"
+                )
+                a_c = Counter(
+                    _norm_catch_sig(_node_text(n, a_b))
+                    for n in (_walk_ts(a_tree.root_node) if a_tree is not None else [])
+                    if n.type == "catch_clause"
+                )
+                for sig, cnt in (b_c - a_c).items():
+                    deleted_legacy_catches[sig] += cnt
 
+    for before_rel, rel, before_text, after_text in loaded_pairs:
         if not _HAS_TREE_SITTER:
             signals.extend(_regex_fallback_scan_file(rel, before_text, after_text))
             continue
@@ -1018,7 +1185,16 @@ def scan_ts_js_directories(
                 changed_fns.append(cf)
                 changed_prod_names.add(a_snap.name)
                 changed_prod_names.add(Path(rel).stem)
-                signals.extend(_analyze_ts_function_pair(cf, b_node, b_bytes, a_node, a_bytes))
+                signals.extend(
+                    _analyze_ts_function_pair(
+                        cf,
+                        b_node,
+                        b_bytes,
+                        a_node,
+                        a_bytes,
+                        deleted_legacy_catches=deleted_legacy_catches,
+                    )
+                )
             elif a_entry and not b_entry:
                 a_snap, a_node, a_bytes = a_entry
                 cf = ChangedFunction(
@@ -1039,7 +1215,16 @@ def scan_ts_js_directories(
                 )
                 changed_fns.append(cf)
                 changed_prod_names.add(a_snap.name)
-                signals.extend(_analyze_ts_function_pair(cf, None, None, a_node, a_bytes))
+                signals.extend(
+                    _analyze_ts_function_pair(
+                        cf,
+                        None,
+                        None,
+                        a_node,
+                        a_bytes,
+                        deleted_legacy_catches=deleted_legacy_catches,
+                    )
+                )
 
     for rel, b_txt, a_txt in test_file_pairs:
         signals.extend(_inspect_ts_test_file_ast(rel, b_txt, a_txt, changed_prod_names))

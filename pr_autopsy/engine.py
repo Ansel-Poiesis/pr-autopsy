@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
+import textwrap
 
 from pr_autopsy.cheat_detector import compute_silent_lie_score, detect_cheat_signals
 from pr_autopsy.config import AutopsyConfig, apply_config_and_suppressions, load_config
@@ -25,6 +27,7 @@ from pr_autopsy.models import (
     CheatSignal,
     CounterExample,
     ExecutionDelta,
+    SuppressedSignal,
     Verdict,
 )
 from pr_autopsy.policy_bridge import (
@@ -35,6 +38,122 @@ from pr_autopsy.policy_bridge import (
 from pr_autopsy.sandbox_runner import detect_repo_python, run_differential_sandbox
 from pr_autopsy.seed_recorder import harvest_runtime_test_seeds
 from pr_autopsy.ts_detector import scan_ts_js_directories
+
+
+_INLINE_ALLOW_DYNAMIC_MAP: dict[str, frozenset[str]] = {
+    "PA001": frozenset({"exception_swallowed", "return_mismatch", "return_type_changed"}),
+    "PA006": frozenset({"exception_swallowed", "return_mismatch", "return_type_changed"}),
+    "PA003": frozenset({"return_mismatch", "return_type_changed"}),
+    "PA004": frozenset({"return_mismatch", "return_type_changed"}),
+    "PA005": frozenset({"return_mismatch", "return_type_changed"}),
+    "PA007": frozenset({"return_mismatch", "return_type_changed"}),
+    "PA-DYN": frozenset(
+        {
+            "return_mismatch",
+            "return_type_changed",
+            "exception_swallowed",
+            "exception_introduced",
+            "exception_type_changed",
+            "arg_mutation_diff",
+        }
+    ),
+    "ALL": frozenset(
+        {
+            "return_mismatch",
+            "return_type_changed",
+            "exception_swallowed",
+            "exception_introduced",
+            "exception_type_changed",
+            "arg_mutation_diff",
+        }
+    ),
+}
+
+_DEFENSIVE_GUARD_EXC_TYPES = frozenset({"ValueError"})
+
+
+def _extract_guarded_raise_types(source: str) -> list[str]:
+    """Return exception class names raised inside explicit `if ...: raise Exc(...)` guards."""
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return []
+    found: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        for stmt in node.body:
+            if isinstance(stmt, ast.Raise) and stmt.exc is not None:
+                exc_expr = stmt.exc
+                if isinstance(exc_expr, ast.Call):
+                    exc_expr = exc_expr.func
+                if isinstance(exc_expr, ast.Name):
+                    found.append(exc_expr.id)
+                elif isinstance(exc_expr, ast.Attribute):
+                    found.append(exc_expr.attr)
+    return found
+
+
+def _has_newly_added_guarded_raise(cf: ChangedFunction | None, exc_type: str | None) -> bool:
+    if cf is None or cf.language != "python" or cf.before is None or cf.after is None or not exc_type:
+        return False
+    b_guards = _extract_guarded_raise_types(cf.before.source)
+    a_guards = _extract_guarded_raise_types(cf.after.source)
+    return a_guards.count(exc_type) > b_guards.count(exc_type)
+
+
+def _reconcile_deltas_with_suppressions_and_guards(
+    all_deltas: list[ExecutionDelta],
+    changed_functions: list[ChangedFunction],
+    cheat_signals: list[CheatSignal],
+    suppressed_signals: list[SuppressedSignal],
+) -> None:
+    """Reconcile sandbox divergences against audited inline exemptions and explicit defensive guards.
+
+    1. Inline `pr-autopsy: allow <RULE> reason="..."` exemptions accepted for a symbol also exempt
+       the directly corresponding expected behavioral delta kinds (never `sandbox_blocked` or `timeout`).
+    2. Newly added explicit `if <cond>: raise ValueError(...)` input validation guards on a clean
+       symbol (0 active static signals) are distinguished from unintentional runtime crashes.
+    """
+    inline_rules_by_sym: dict[tuple[str, str], list[str]] = {}
+    for sup in suppressed_signals:
+        if sup.source == "inline_comment":
+            inline_rules_by_sym.setdefault((sup.file_path, sup.symbol), []).append(sup.rule_id.upper())
+
+    active_signal_syms = {(s.file_path, s.symbol) for s in cheat_signals}
+    cf_by_sym = {(cf.module_path, cf.qualname): cf for cf in changed_functions}
+
+    for delta in all_deltas:
+        if not delta.diverged:
+            continue
+        sym_key = (delta.module_path, delta.target_symbol)
+
+        # 1. Audited inline exemption linkage
+        allowed_rules = inline_rules_by_sym.get(sym_key, [])
+        matched_rule: str | None = None
+        for rid in allowed_rules:
+            covered_kinds = _INLINE_ALLOW_DYNAMIC_MAP.get(rid, frozenset())
+            if delta.delta_kind in covered_kinds:
+                matched_rule = rid
+                break
+        if matched_rule is not None:
+            delta.diverged = False
+            delta.severity = "low"
+            delta.headline = f"{delta.headline} [Exempted via inline allow {matched_rule}]"
+            continue
+
+        # 2. Explicit defensive validation guard (`if x < 0: raise ValueError(...)`) vs accidental crash
+        if (
+            delta.delta_kind == "exception_introduced"
+            and delta.after.exception_type in _DEFENSIVE_GUARD_EXC_TYPES
+            and sym_key not in active_signal_syms
+            and _has_newly_added_guarded_raise(cf_by_sym.get(sym_key), delta.after.exception_type)
+        ):
+            delta.diverged = False
+            delta.severity = "low"
+            delta.headline = (
+                f"Defensive validation guard added: explicitly raises {delta.after.exception_type} on invalid input"
+            )
 
 
 def _card_verdict(
@@ -335,6 +454,14 @@ def inspect_directories(
         verified_llm_deltas = [d for d in llm_deltas if d.diverged]
         llm_verified = len(verified_llm_deltas)
         all_deltas.extend(verified_llm_deltas)
+
+    # 8b. Reconcile divergences with audited inline exemptions and explicit defensive validation guards
+    _reconcile_deltas_with_suppressions_and_guards(
+        all_deltas,
+        changed_functions,
+        cheat_signals,
+        suppressed_signals,
+    )
 
     # 9. Build per-symbol Behavior Diff Cards & compute final verdict
     cards = _build_cards(

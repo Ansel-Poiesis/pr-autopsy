@@ -202,6 +202,71 @@ def _base_type(annotation: str | None) -> str:
     return norm
 
 
+def _split_top_level_args(inner: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    for ch in inner:
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    return [p for p in parts if p]
+
+
+def _sample_for_elem_type(elem: str) -> Any:
+    eb = _base_type(elem)
+    if eb in {"str", "string"}:
+        return "sample"
+    if eb in {"float", "number"}:
+        return 1.0
+    if eb in {"bool", "boolean"}:
+        return True
+    if eb == "int":
+        return 1
+    if eb in {"decimal", "decimal.decimal"}:
+        return {"__py__": "decimal", "v": "10.00"}
+    if eb in {"path", "pathlib.path"}:
+        return {"__py__": "path", "v": "sample.txt"}
+    if eb.startswith("dict") or eb.startswith("record<"):
+        return {"a": 1}
+    if eb.startswith("list") or eb.endswith("[]"):
+        return ["sample"]
+    return 1
+
+
+def _is_ts_synthesizable_type(annotation: str | None) -> bool:
+    """Return True if a TS/JS parameter annotation can be safely synthesized without bogus TypeErrors."""
+    if not annotation or not annotation.strip():
+        return True
+    raw = annotation.strip()
+    if "=>" in raw:
+        return False
+    parts = [p.strip() for p in raw.split("|") if p.strip()]
+    for part in parts:
+        low = part.lower().replace(" ", "")
+        if low in {"null", "undefined", "void"}:
+            continue
+        if low in {"number", "string", "boolean", "any", "unknown", "object"}:
+            return True
+        if low.startswith(("array<", "readonlyarray<", "record<")) or low.endswith("[]"):
+            return True
+        if (part.startswith(("'", '"')) and part.endswith(("'", '"'))) or re.match(r"^-?\d+(?:\.\d+)?$", low):
+            return True
+        if part.startswith("{") and part.endswith("}"):
+            # Inline data shape without method signatures
+            if "(" not in part:
+                return True
+    return False
+
+
 def _default_baseline_value(param: ParameterSpec) -> Any:
     if param.has_default and param.default_value is not None:
         return param.default_value
@@ -236,12 +301,55 @@ def _default_baseline_value(param: ParameterSpec) -> Any:
         return {"__py__": "uuid", "v": "12345678-1234-5678-1234-567812345678"}
     if btype in {"path", "pathlib.path"}:
         return {"__py__": "path", "v": "sample.txt"}
-    if btype.startswith(("set[", "frozenset[")) or btype in {"set", "frozenset"}:
+    if btype.startswith(("set[", "frozenset[")) and btype.endswith("]"):
+        inner = btype[btype.index("[") + 1 : -1]
+        el = _sample_for_elem_type(inner)
+        if isinstance(el, str):
+            return {"__py__": "set", "v": ["a", "b"]}
         return {"__py__": "set", "v": [1, 2]}
-    if btype.startswith("list") or btype.endswith("[]"):
+    if btype in {"set", "frozenset"}:
+        return {"__py__": "set", "v": [1, 2]}
+    if btype.startswith(("list[", "sequence[", "iterable[", "mutablesequence[", "array<", "readonlyarray<")):
+        open_ch = "[" if "[" in btype else "<"
+        close_ch = "]" if open_ch == "[" else ">"
+        inner = btype[btype.index(open_ch) + 1 : -1] if btype.endswith(close_ch) else ""
+        el = _sample_for_elem_type(inner)
+        if isinstance(el, str):
+            return ["sample", "item"]
+        if isinstance(el, bool):
+            return [True, False]
+        if isinstance(el, float):
+            return [1.0, 2.0]
+        if isinstance(el, dict):
+            return [el]
         return [1, 2, 3]
-    if btype.startswith("dict") or btype.startswith("record<"):
+    if btype.endswith("[]"):
+        el = _sample_for_elem_type(btype[:-2])
+        if isinstance(el, str):
+            return ["sample", "item"]
+        if isinstance(el, bool):
+            return [True, False]
+        if isinstance(el, float):
+            return [1.0, 2.0]
+        return [1, 2, 3]
+    if btype == "list" or btype.startswith("list"):
+        return [1, 2, 3]
+    if btype.startswith(("dict[", "mapping[", "mutablemapping[", "record<")):
+        open_ch = "[" if "[" in btype else "<"
+        close_ch = "]" if open_ch == "[" else ">"
+        inner = btype[btype.index(open_ch) + 1 : -1] if btype.endswith(close_ch) else ""
+        parts = _split_top_level_args(inner)
+        val_sample = _sample_for_elem_type(parts[1]) if len(parts) >= 2 else 1
+        return {"a": val_sample}
+    if btype.startswith("dict") or btype.startswith("record"):
         return {"a": 1}
+    if btype.startswith("tuple[") and btype.endswith("]"):
+        parts = _split_top_level_args(btype[len("tuple[") : -1])
+        if parts and parts[-1] == "...":
+            el = _sample_for_elem_type(parts[0])
+            return [el, el]
+        if parts:
+            return [_sample_for_elem_type(p) for p in parts]
     if btype.startswith("tuple"):
         return [1, 2]
     if any(k in lname for k in ("amount", "price", "total", "cost", "rate", "fee", "discount")):
@@ -306,12 +414,93 @@ def _edge_values_for_param(param: ParameterSpec) -> list[tuple[Any, str]]:
     return edges
 
 
+def _extract_attr_chain(node: ast.AST, param_names: set[str]) -> tuple[str, list[str]] | None:
+    """Unwrap chained attribute access `parcel.dims.length_cm` -> `('parcel', ['dims', 'length_cm'])`."""
+    attrs: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if attrs and isinstance(cur, ast.Name) and cur.id in param_names:
+        attrs.reverse()
+        return cur.id, attrs
+    return None
+
+
+def _build_nested_override(attr_path: list[str], value: Any) -> dict[str, Any]:
+    nested: Any = value
+    for attr in reversed(attr_path):
+        nested = {attr: nested}
+    return nested
+
+
+def _has_blocking_daemon_loop(source: str, fn_name: str) -> bool:
+    """Detect blocking infinite/daemon polling loops (`while True`, `while not self._stop.wait(...)`, `serve_forever`)."""
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return False
+    daemon_names = {"_loop", "serve_forever", "run_forever", "listen_forever", "watch_loop", "poll_loop", "event_loop"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn_txt = ast.unparse(node.func)
+            if fn_txt.endswith((".serve_forever", ".run_forever", "uvicorn.run")):
+                return True
+        if isinstance(node, ast.While):
+            if fn_name in daemon_names:
+                return True
+            test = node.test
+            if isinstance(test, ast.Constant) and test.value is True:
+                return True
+            test_txt = ast.unparse(test)
+            if ".wait(" in test_txt or ".is_set()" in test_txt or "_running" in test_txt or ".running" in test_txt:
+                return True
+    return False
+
+
+def _is_cli_command_entrypoint(changed_fn: ChangedFunction) -> bool:
+    """Return True if a Python function is a Typer/Click CLI `@app.command` entrypoint whose parameters
+    rely on CLI framework validation (e.g. `typer.Argument(..., exists=True)` / `typer.Option(...)`).
+    Static AST rules still scan these functions in full, but blind direct calls bypass CLI validation.
+    """
+    if changed_fn.language != "python":
+        return False
+    snaps = [s for s in (changed_fn.before, changed_fn.after) if s is not None]
+    for snap in snaps:
+        is_cmd_dec = any(
+            d.split("(")[0].endswith((".command", ".callback")) or d.split("(")[0] in {"command", "click.command"}
+            for d in snap.decorators
+        )
+        if not is_cmd_dec:
+            continue
+        has_cli_param = any(
+            p.default_repr and any(tok in p.default_repr for tok in ("Option(", "Argument(", "click."))
+            for p in snap.parameters
+        )
+        if has_cli_param or snap.return_annotation in (None, "None"):
+            return True
+    return False
+
+
+def _is_preexisting_daemon_loop(changed_fn: ChangedFunction) -> bool:
+    """Return True if BOTH before and after are preexisting blocking daemon/server loops.
+
+    Never skips functions where an infinite loop was newly introduced in `after`!
+    """
+    if changed_fn.language != "python" or changed_fn.before is None or changed_fn.after is None:
+        return False
+    return _has_blocking_daemon_loop(changed_fn.before.source, changed_fn.name) and _has_blocking_daemon_loop(
+        changed_fn.after.source, changed_fn.name
+    )
+
+
 def _extract_ast_probes(
     sources: list[str],
     param_names: set[str],
     self_attr_values: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[tuple[Any, str]]], set[str]]:
-    """Extract comparison boundary constants (including `self.<attr>` defaults) and denominators."""
+    """Extract comparison boundary constants (including chained comparisons, nested `param.a.b`
+    dataclass fields, and `self.<attr>` defaults) and division denominators."""
     per_param: dict[str, list[tuple[Any, str]]] = {}
     denominators: set[str] = set()
     self_vals = self_attr_values or {}
@@ -328,6 +517,70 @@ def _extract_ast_probes(
             return True, self_vals[node.attr]
         return False, None
 
+    def _unwrap_const(expr: ast.AST) -> tuple[bool, Any]:
+        if isinstance(expr, ast.Constant):
+            return True, expr.value
+        if (
+            isinstance(expr, ast.UnaryOp)
+            and isinstance(expr.op, ast.USub)
+            and isinstance(expr.operand, ast.Constant)
+            and isinstance(expr.operand.value, (int, float))
+            and not isinstance(expr.operand.value, bool)
+        ):
+            return True, -expr.operand.value
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "Decimal"
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Constant)
+        ):
+            raw = expr.args[0].value
+            try:
+                return True, float(raw) if "." in str(raw) else int(raw)
+            except Exception:
+                return False, None
+        return _resolve_bound(expr)
+
+    def _emit_bound_values(target: str, attr_path: list[str] | None, const_val: Any) -> None:
+        label = f"{target}.{'.'.join(attr_path)}" if attr_path else target
+
+        def _wrap(v: Any) -> Any:
+            return _build_nested_override(attr_path, v) if attr_path else v
+
+        if isinstance(const_val, bool):
+            per_param.setdefault(target, []).append((_wrap(const_val), f"Boolean boundary `{label}={const_val!r}`"))
+        elif isinstance(const_val, int):
+            per_param.setdefault(target, []).extend(
+                [
+                    (_wrap(const_val), f"Exact AST boundary `{label}={const_val}`"),
+                    (_wrap(const_val - 1), f"AST boundary-1 `{label}={const_val - 1}`"),
+                    (_wrap(const_val + 1), f"AST boundary+1 `{label}={const_val + 1}`"),
+                ]
+            )
+        elif isinstance(const_val, float):
+            per_param.setdefault(target, []).extend(
+                [
+                    (_wrap(const_val), f"Exact AST boundary `{label}={const_val}`"),
+                    (_wrap(round(const_val - 1.0, 6)), f"AST boundary-1 `{label}`"),
+                    (_wrap(round(const_val + 1.0, 6)), f"AST boundary+1 `{label}`"),
+                ]
+            )
+        elif isinstance(const_val, str):
+            per_param.setdefault(target, []).extend(
+                [
+                    (_wrap(const_val), f"Exact string branch `{label}={const_val!r}`"),
+                    (_wrap(""), f"Empty string boundary on `{label}`"),
+                ]
+            )
+        elif const_val is None:
+            per_param.setdefault(target, []).extend(
+                [
+                    (_wrap(0), f"Falsy zero vs None probe on `{label}`"),
+                    (_wrap(None), f"Explicit None probe on `{label}`"),
+                ]
+            )
+
     for src in sources:
         if not src:
             continue
@@ -337,71 +590,23 @@ def _extract_ast_probes(
             continue
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
-                left, right = node.left, node.comparators[0]
-
-                def _unwrap_const(expr: ast.AST) -> tuple[bool, Any]:
-                    if isinstance(expr, ast.Constant):
-                        return True, expr.value
-                    if (
-                        isinstance(expr, ast.Call)
-                        and isinstance(expr.func, ast.Name)
-                        and expr.func.id == "Decimal"
-                        and len(expr.args) == 1
-                        and isinstance(expr.args[0], ast.Constant)
-                    ):
-                        raw = expr.args[0].value
-                        try:
-                            return True, float(raw) if "." in str(raw) else int(raw)
-                        except Exception:
-                            return False, None
-                    return _resolve_bound(expr)
-
-                target: str | None = None
-                const_val: Any = None
-                ok_r, val_r = _unwrap_const(right)
-                ok_l, val_l = _unwrap_const(left)
-                if isinstance(left, ast.Name) and left.id in param_names and ok_r:
-                    target = left.id
-                    const_val = val_r
-                elif isinstance(right, ast.Name) and right.id in param_names and ok_l:
-                    target = right.id
-                    const_val = val_l
-
-                if target is None:
-                    continue
-                if isinstance(const_val, bool):
-                    per_param.setdefault(target, []).append((const_val, f"Boolean boundary `{target}={const_val!r}`"))
-                elif isinstance(const_val, int):
-                    per_param.setdefault(target, []).extend(
-                        [
-                            (const_val, f"Exact AST boundary `{target}={const_val}`"),
-                            (const_val - 1, f"AST boundary-1 `{target}={const_val - 1}`"),
-                            (const_val + 1, f"AST boundary+1 `{target}={const_val + 1}`"),
-                        ]
-                    )
-                elif isinstance(const_val, float):
-                    per_param.setdefault(target, []).extend(
-                        [
-                            (const_val, f"Exact AST boundary `{target}={const_val}`"),
-                            (round(const_val - 1.0, 6), f"AST boundary-1 `{target}`"),
-                            (round(const_val + 1.0, 6), f"AST boundary+1 `{target}`"),
-                        ]
-                    )
-                elif isinstance(const_val, str):
-                    per_param.setdefault(target, []).extend(
-                        [
-                            (const_val, f"Exact string branch `{target}={const_val!r}`"),
-                            ("", f"Empty string boundary on `{target}`"),
-                        ]
-                    )
-                elif const_val is None:
-                    per_param.setdefault(target, []).extend(
-                        [
-                            (0, f"Falsy zero vs None probe on `{target}`"),
-                            (None, f"Explicit None probe on `{target}`"),
-                        ]
-                    )
+            if isinstance(node, ast.Compare) and node.ops and len(node.ops) == len(node.comparators):
+                operands = [node.left, *node.comparators]
+                for left, right in zip(operands, operands[1:]):
+                    ok_r, val_r = _unwrap_const(right)
+                    ok_l, val_l = _unwrap_const(left)
+                    if isinstance(left, ast.Name) and left.id in param_names and ok_r:
+                        _emit_bound_values(left.id, None, val_r)
+                    elif isinstance(right, ast.Name) and right.id in param_names and ok_l:
+                        _emit_bound_values(right.id, None, val_l)
+                    else:
+                        chain_l = _extract_attr_chain(left, param_names)
+                        if chain_l is not None and ok_r:
+                            _emit_bound_values(chain_l[0], chain_l[1], val_r)
+                            continue
+                        chain_r = _extract_attr_chain(right, param_names)
+                        if chain_r is not None and ok_l:
+                            _emit_bound_values(chain_r[0], chain_r[1], val_l)
 
             elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 for sub in ast.walk(node.right):
@@ -465,6 +670,10 @@ def synthesize_counterexamples_split(
         return [], []
     if changed_fn.before.is_nested or changed_fn.after.is_nested:
         return [], []
+    if _is_preexisting_daemon_loop(changed_fn):
+        return [], []
+    if _is_cli_command_entrypoint(changed_fn):
+        return [], []
 
     params = [
         p
@@ -473,6 +682,10 @@ def synthesize_counterexamples_split(
     ]
     posonly_order = [p.name for p in params if p.kind == "posonly"]
     is_ts = changed_fn.language in {"typescript", "javascript"}
+    if is_ts:
+        for p in params:
+            if not p.has_default and not _is_optional(p.annotation) and not _is_ts_synthesizable_type(p.annotation):
+                return [], []
     default_init = _default_init_kwargs(changed_fn) if not is_ts else {}
 
     if not params:
@@ -536,6 +749,7 @@ def synthesize_counterexamples_split(
                     CounterExample(
                         case_id=f"{changed_fn.qualname}:{len(zero_cases) + 1}",
                         target_symbol=changed_fn.qualname,
+                        before_symbol=changed_fn.renamed_from,
                         module_path=changed_fn.module_path,
                         language=changed_fn.language,
                         args=[],
@@ -553,6 +767,7 @@ def synthesize_counterexamples_split(
             CounterExample(
                 case_id=f"{changed_fn.qualname}:0",
                 target_symbol=changed_fn.qualname,
+                before_symbol=changed_fn.renamed_from,
                 module_path=changed_fn.module_path,
                 language=changed_fn.language,
                 args=[],
@@ -726,6 +941,7 @@ def synthesize_counterexamples_split(
             CounterExample(
                 case_id=f"{changed_fn.qualname}:{len(unique_cases) + 1}",
                 target_symbol=changed_fn.qualname,
+                before_symbol=changed_fn.renamed_from,
                 module_path=changed_fn.module_path,
                 language=changed_fn.language,
                 args=args_list,

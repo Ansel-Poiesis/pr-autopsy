@@ -617,6 +617,15 @@ def render_html_report(report: AutopsyReport) -> str:
     max-width: 260px;
   }}
   .copy-btn {{ font-size: 13px; padding: 7px 11px; }}
+  .jump-link[hidden], .jump-rail[hidden], .filter-status[hidden] {{ display: none; }}
+  .filter-status {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    padding-top: 14px;
+    font-variant-numeric: tabular-nums;
+  }}
   .jump-rail {{
     display: flex;
     flex-wrap: wrap;
@@ -886,6 +895,10 @@ def render_html_report(report: AutopsyReport) -> str:
     <div class="ref-line">{_esc(report.executive_summary)}</div>
   </div>
 
+  <div class="filter-status" hidden>
+    <strong id="match-count" role="status"></strong>
+    <button class="filter-btn" type="button" id="reset-filters">Clear filters</button>
+  </div>
   <nav class="jump-rail" aria-label="Changed symbols">{nav_items}</nav>
 
   <div id="cards-root">
@@ -927,8 +940,18 @@ if (themeBtn) {{
   }});
 }}
 
+const jumpRail = document.querySelector('.jump-rail');
+const jumpLinks = jumpRail.querySelectorAll('.jump-link');
+const filterStatus = document.querySelector('.filter-status');
+const modeButtons = document.querySelectorAll('.filter-btn[data-filter]');
 function applyFilters() {{
-  document.querySelectorAll('.symbol-row').forEach((row) => {{
+  let matches = 0;
+  modeButtons.forEach(btn => {{
+    const selected = btn.dataset.filter === activeMode;
+    btn.classList.toggle('active', selected);
+    btn.setAttribute('aria-pressed', String(selected));
+  }});
+  document.querySelectorAll('.symbol-row').forEach((row, index) => {{
     const modeOk = activeMode === 'all'
       || (activeMode === 'diverged' && row.dataset.diverged === 'true')
       || (activeMode === 'ast' && row.dataset.ast === 'true')
@@ -936,13 +959,17 @@ function applyFilters() {{
     const qOk = !activeQuery || (row.dataset.search || '').includes(activeQuery);
     const fOk = !activeFile || row.dataset.file === activeFile;
     row.hidden = !(modeOk && qOk && fOk);
+    jumpLinks[index].hidden = row.hidden;
+    if (!row.hidden) matches++;
   }});
+  jumpRail.hidden = matches === 0;
+  filterStatus.hidden = !activeQuery && !activeFile && activeMode === 'all';
+  document.getElementById('match-count').textContent = matches
+    ? `${{matches}} of ${{jumpLinks.length}} symbols` : 'No matching symbols';
 }}
 
-document.querySelectorAll('.filter-btn[data-filter]').forEach((btn) => {{
+modeButtons.forEach((btn) => {{
   btn.addEventListener('click', () => {{
-    document.querySelectorAll('.filter-btn[data-filter]').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
     activeMode = btn.dataset.filter || 'all';
     applyFilters();
   }});
@@ -963,6 +990,16 @@ if (fileSelect) {{
     applyFilters();
   }});
 }}
+
+document.getElementById('reset-filters').addEventListener('click', () => {{
+  activeMode = 'all';
+  activeQuery = searchInput.value = '';
+  activeFile = '';
+  if (fileSelect) fileSelect.value = '';
+  applyFilters();
+  searchInput.focus();
+}});
+applyFilters();
 
 function triggerDownload(content, filename, mime) {{
   const blob = new Blob([content], {{ type: mime }});

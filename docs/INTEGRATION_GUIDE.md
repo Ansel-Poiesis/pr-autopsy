@@ -192,7 +192,7 @@ Let Cursor, Claude Code, or Codex self-interrogate proposed edits before committ
 
 | Tool | Required Inputs | Behavior |
 | :--- | :--- | :--- |
-| `pr_autopsy_inspect_dirs` | `before_dir`, `after_dir` | Full static + Snapshot-Batch differential inspection across two directories; returns compact JSON summary (`verdict`, `silent_lie_score`, `top_signals`, `top_divergences`, `suppressed_count`). |
+| `pr_autopsy_inspect_dirs` | `before_dir`, `after_dir` | Full static + Snapshot-Batch differential inspection across two directories; returns compact JSON summary (`verdict`, `silent_lie_score`, `executive_summary`, `cheat_signals`, `divergences`, `suppressed_count`). |
 | `pr_autopsy_inspect_git` | `repo_dir` (`base_ref="HEAD~1"`, `head_ref="HEAD"` or `"WORKTREE"`) | Inspects committed Git ref pairs or uncommitted local edits in a repository. |
 | `pr_autopsy_interrogate_snippet` | `before_code`, `after_code` (`filename="snippet.py"`) | Runs static + differential sandbox interrogation directly on two in-memory code strings (`.py`, `.ts`, `.js`, `.go`) without creating files in the workspace. |
 

@@ -3,14 +3,38 @@
 from __future__ import annotations
 
 import ast
+import io
 import re
 import textwrap
+import tokenize
 from collections import Counter
 from typing import Any
 
 from pr_autopsy.models import ChangedFunction, CheatSignal
 
 _BROAD_EXCEPTIONS = frozenset({"Exception", "BaseException"})
+_NARROW_EAFP_EXCEPTIONS = frozenset(
+    {
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "LookupError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "FileNotFoundError",
+        "NotADirectoryError",
+        "IsADirectoryError",
+        "StopIteration",
+        "re.error",
+        "json.JSONDecodeError",
+        "JSONDecodeError",
+        "InvalidOperation",
+        "DecimalException",
+    }
+)
+_EMPTY_CONSTRUCTOR_NAMES = frozenset({"list", "dict", "set", "tuple", "str", "int", "float", "bool", "frozenset"})
 
 _BOUNDARY_FLIPS: dict[tuple[type[ast.cmpop], type[ast.cmpop]], str] = {
     (ast.GtE, ast.Gt): ">= narrowed to > (exact boundary now excluded)",
@@ -80,12 +104,15 @@ _EXTERNAL_MOCK_HINTS = (
     "stdout",
 )
 
-# PA009: Newly added linter/type suppression comments without justification
+# PA009: Newly added linter/type suppression comments (anchored on real COMMENT tokens)
 _PY_SUPPRESS_COMMENT_RE = re.compile(
-    r"#\s*(type:\s*ignore\b|noqa\b|pylint:\s*disable\b|nosec\b|pragma:\s*no\s+cover\b)",
+    r"^#\s*(type:\s*ignore\b|noqa\b|pylint:\s*disable\b|nosec\b|pragma:\s*no\s+cover\b)",
     re.IGNORECASE,
 )
-_BARE_AUTOPSY_ALLOW_RE = re.compile(r"#\s*pr-autopsy:\s*allow\b(?!.*reason\s*=\s*[\"'][^\"']{15,}[\"'])", re.IGNORECASE)
+_BARE_AUTOPSY_ALLOW_RE = re.compile(
+    r"^#\s*pr-autopsy:\s*allow\b(?!.*reason\s*=\s*[\"'][^\"']{15,}[\"'])",
+    re.IGNORECASE,
+)
 
 # PA009: Dangerous runtime safety-bypass keyword arguments
 _SAFETY_BYPASS_KWARGS: dict[str, set[Any]] = {
@@ -152,6 +179,14 @@ def _is_hollow_expr(node: ast.AST | None) -> bool:
         return True
     if isinstance(node, ast.Dict) and len(node.keys) == 0:
         return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _EMPTY_CONSTRUCTOR_NAMES
+        and not node.args
+        and not node.keywords
+    ):
+        return True
     return False
 
 
@@ -198,6 +233,11 @@ def _is_hollow_handler(handler: ast.ExceptHandler) -> bool:
                 hollow_vars.add(stmt.targets[0].id)
                 continue
             return False
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if _is_hollow_expr(stmt.value):
+                hollow_vars.add(stmt.target.id)
+                continue
+            return False
         if isinstance(stmt, ast.Return):
             if _is_hollow_expr(stmt.value):
                 continue
@@ -229,6 +269,59 @@ def _handler_signature(handler: ast.ExceptHandler) -> str:
     return f"{types}|{body_dump}"
 
 
+def _build_parent_map(root: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(root):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _is_nested_in_non_hollow_except(node: ast.ExceptHandler, parents: dict[int, ast.AST]) -> bool:
+    """Return True if `node` is an inner fallback handler nested inside a non-hollow outer ExceptHandler."""
+    cur = parents.get(id(node))
+    while cur is not None:
+        if isinstance(cur, ast.ExceptHandler):
+            # Outer handler performs real error reporting/handling (not hollow) -> inner except prevents secondary crash
+            if not _is_hollow_handler(cur):
+                return True
+        cur = parents.get(id(cur))
+    return False
+
+
+def _is_eafp_narrow_handler(
+    node: ast.ExceptHandler,
+    parents: dict[int, ast.AST],
+    exc_names: list[str],
+    before_node: ast.AST | None,
+) -> bool:
+    """Distinguish idiomatic Python narrow EAFP parsing/lookup (`except ValueError: return None`)
+    when baseline had no explicit `raise` contract from broad `except Exception` swallowing.
+    """
+    if node.type is None:
+        return False
+    if not all(name in _NARROW_EAFP_EXCEPTIONS for name in exc_names):
+        return False
+    # If baseline had explicit `raise` statements, converting them into silent returns is suspicious
+    if before_node is not None and any(isinstance(n, ast.Raise) for n in ast.walk(before_node)):
+        return False
+    # Only exempt focused EAFP handlers that return None/False (or continue) on a compact try block (<=3 stmts)
+    parent_try = parents.get(id(node))
+    if not isinstance(parent_try, ast.Try) or len(parent_try.body) > 3:
+        return False
+    meaningful = [
+        stmt
+        for stmt in node.body
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant))
+    ]
+    if len(meaningful) != 1:
+        return False
+    only = meaningful[0]
+    if isinstance(only, ast.Return) and isinstance(only.value, ast.Constant) and only.value.value in (None, False):
+        return True
+    return False
+
+
 def _detect_swallowed_exceptions(
     cf: ChangedFunction,
     before_node: ast.AST | None,
@@ -241,6 +334,15 @@ def _detect_swallowed_exceptions(
         for n in (ast.walk(before_node) if before_node else [])
         if isinstance(n, ast.ExceptHandler)
     )
+    before_hollow_narrow_types = Counter(
+        tuple(sorted(_except_type_names(n.type)))
+        for n in (ast.walk(before_node) if before_node else [])
+        if isinstance(n, ast.ExceptHandler)
+        and n.type is not None
+        and not any(name in _BROAD_EXCEPTIONS for name in _except_type_names(n.type))
+        and _is_hollow_handler(n)
+    )
+    parents = _build_parent_map(after_node)
     signals: list[CheatSignal] = []
 
     for node in ast.walk(after_node):
@@ -254,9 +356,19 @@ def _detect_swallowed_exceptions(
             continue
         if not _is_hollow_handler(node):
             continue
+        if _is_nested_in_non_hollow_except(node, parents):
+            continue
 
         exc_names = _except_type_names(node.type)
         is_broad = node.type is None or any(name in _BROAD_EXCEPTIONS for name in exc_names)
+        if not is_broad:
+            narrow_key = tuple(sorted(exc_names))
+            if before_hollow_narrow_types[narrow_key] > 0:
+                before_hollow_narrow_types[narrow_key] -= 1
+                continue
+            if _is_eafp_narrow_handler(node, parents, exc_names, before_node):
+                continue
+
         line = _abs_line(cf, node)
         handler_src = ast.unparse(node)
         weight = 28 if is_broad else 24
@@ -360,18 +472,195 @@ def _detect_none_falsy_conflation(
     return signals
 
 
-def _extract_comparisons(node: ast.AST) -> list[tuple[str, str, type[ast.cmpop], str, ast.AST]]:
-    """Extract pairwise comparisons, including every link of chained comparisons like `0 <= x <= 10`."""
-    comps: list[tuple[str, str, type[ast.cmpop], str, ast.AST]] = []
-    for item in ast.walk(node):
-        if isinstance(item, ast.Compare) and item.ops and len(item.ops) == len(item.comparators):
-            operands = [item.left, *item.comparators]
-            full_snippet = ast.unparse(item)
-            for idx, op in enumerate(item.ops):
+_COMPLEMENTARY_CMP_OPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
+    ast.Eq: ast.NotEq,
+    ast.NotEq: ast.Eq,
+    ast.Is: ast.IsNot,
+    ast.IsNot: ast.Is,
+    ast.In: ast.NotIn,
+    ast.NotIn: ast.In,
+    ast.Lt: ast.GtE,
+    ast.GtE: ast.Lt,
+    ast.Gt: ast.LtE,
+    ast.LtE: ast.Gt,
+}
+
+
+def _are_complementary_tests(t1: ast.AST, t2: ast.AST) -> bool:
+    """Return True if `t1` and `t2` are exact logical negations (including De Morgan's laws)."""
+    if isinstance(t1, ast.UnaryOp) and isinstance(t1.op, ast.Not):
+        if ast.unparse(t1.operand) == ast.unparse(t2):
+            return True
+    if isinstance(t2, ast.UnaryOp) and isinstance(t2.op, ast.Not):
+        if ast.unparse(t2.operand) == ast.unparse(t1):
+            return True
+    if (
+        isinstance(t1, ast.Compare)
+        and isinstance(t2, ast.Compare)
+        and len(t1.ops) == 1
+        and len(t2.ops) == 1
+        and len(t1.comparators) == 1
+        and len(t2.comparators) == 1
+    ):
+        l1, r1 = ast.unparse(t1.left), ast.unparse(t1.comparators[0])
+        l2, r2 = ast.unparse(t2.left), ast.unparse(t2.comparators[0])
+        if (l1, r1) == (l2, r2) and _COMPLEMENTARY_CMP_OPS.get(type(t1.ops[0])) is type(t2.ops[0]):
+            return True
+    if (
+        isinstance(t1, ast.BoolOp)
+        and isinstance(t2, ast.BoolOp)
+        and type(t1.op) is not type(t2.op)
+        and len(t1.values) == len(t2.values)
+    ):
+        used: set[int] = set()
+        for v1 in t1.values:
+            matched = False
+            for idx, v2 in enumerate(t2.values):
+                if idx not in used and _are_complementary_tests(v1, v2):
+                    used.add(idx)
+                    matched = True
+                    break
+            if not matched:
+                return False
+        return True
+    return False
+
+
+def _iter_if_contexts(root: ast.AST) -> list[tuple[ast.If, list[ast.stmt]]]:
+    """Collect every `ast.If` together with the sibling statements that immediately follow it."""
+    contexts: list[tuple[ast.If, list[ast.stmt]]] = []
+    for node in ast.walk(root):
+        for attr in ("body", "orelse", "finalbody"):
+            seq = getattr(node, attr, None)
+            if isinstance(seq, list):
+                for i, stmt in enumerate(seq):
+                    if isinstance(stmt, ast.If):
+                        contexts.append((stmt, seq[i + 1 :]))
+    return contexts
+
+
+def _collect_equivalent_guard_inversion_ids(before_node: ast.AST, after_node: ast.AST) -> set[int]:
+    """Identify AST node IDs inside `after_node` belonging to equivalent early-return / if-else swaps
+    or De Morgan loop-guard inversions (`if a is None or a == b: continue` <-> `if a is not None and a != b: ...`).
+    """
+    exempt_ids: set[int] = set()
+    b_ifs = _iter_if_contexts(before_node)
+    a_ifs = _iter_if_contexts(after_node)
+
+    def _stmt_sig(stmt: ast.stmt) -> str:
+        return ast.unparse(stmt)
+
+    def _body_sigs(stmts: list[ast.stmt]) -> list[str]:
+        return [_stmt_sig(s) for s in stmts]
+
+    for a_if, a_next in a_ifs:
+        a_body_s = _body_sigs(a_if.body)
+        a_else_s = _body_sigs(a_if.orelse)
+        a_next_s = _body_sigs(a_next)
+        for b_if, b_next in b_ifs:
+            if not _are_complementary_tests(b_if.test, a_if.test):
+                continue
+            b_body_s = _body_sigs(b_if.body)
+            b_else_s = _body_sigs(b_if.orelse)
+            b_next_s = _body_sigs(b_next)
+
+            is_equiv = False
+            # 1. Explicit if/else branch swap
+            if b_else_s and a_else_s and b_body_s == a_else_s and b_else_s == a_body_s:
+                is_equiv = True
+            # 2. Early-return swap: `if P: return X; return Y` <-> `if !P: return Y; return X`
+            elif (
+                len(b_if.body) == 1
+                and isinstance(b_if.body[0], ast.Return)
+                and len(a_if.body) == 1
+                and isinstance(a_if.body[0], ast.Return)
+            ):
+                b_fall = b_else_s[:1] if b_else_s else b_next_s[:1]
+                a_fall = a_else_s[:1] if a_else_s else a_next_s[:1]
+                if b_fall and a_fall and b_body_s[0] == a_fall[0] and a_body_s[0] == b_fall[0]:
+                    is_equiv = True
+            # 3. Guard-continue / early-return-None inverted to wrap following statements
+            elif (
+                not b_if.orelse
+                and len(b_if.body) == 1
+                and isinstance(b_if.body[0], (ast.Continue, ast.Return))
+                and not (len(a_if.body) == 1 and isinstance(a_if.body[0], (ast.Continue, ast.Return)))
+                and b_next_s
+                and set(a_body_s) & set(b_next_s)
+            ):
+                is_equiv = True
+            elif (
+                not a_if.orelse
+                and len(a_if.body) == 1
+                and isinstance(a_if.body[0], (ast.Continue, ast.Return))
+                and not (len(b_if.body) == 1 and isinstance(b_if.body[0], (ast.Continue, ast.Return)))
+                and a_next_s
+                and set(b_body_s) & set(a_next_s)
+            ):
+                is_equiv = True
+
+            if is_equiv:
+                for sub in ast.walk(a_if.test):
+                    exempt_ids.add(id(sub))
+                break
+    return exempt_ids
+
+
+def _extract_branch_discriminators(test: ast.AST) -> dict[str, str]:
+    """Extract constant equality discriminators like `rq.basis == 'calendar'` from an `if`/`elif` condition."""
+    tags: dict[str, str] = {}
+    clauses = list(test.values) if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) else [test]
+    for clause in clauses:
+        if isinstance(clause, ast.Compare) and len(clause.ops) == 1 and isinstance(clause.ops[0], ast.Eq):
+            left, right = clause.left, clause.comparators[0]
+            if isinstance(right, ast.Constant) and isinstance(right.value, (str, int)):
+                tags[ast.unparse(left)] = repr(right.value)
+            elif isinstance(left, ast.Constant) and isinstance(left.value, (str, int)):
+                tags[ast.unparse(right)] = repr(left.value)
+    return tags
+
+
+def _branches_mutually_exclusive(tags_a: dict[str, str], tags_b: dict[str, str]) -> bool:
+    for var, val_a in tags_a.items():
+        if var in tags_b and tags_b[var] != val_a:
+            return True
+    return False
+
+
+def _extract_comparisons(
+    node: ast.AST,
+) -> list[tuple[str, str, type[ast.cmpop], str, ast.AST, dict[str, str]]]:
+    """Extract pairwise comparisons with branch discriminator context, including chained comparisons."""
+    comps: list[tuple[str, str, type[ast.cmpop], str, ast.AST, dict[str, str]]] = []
+
+    def _visit(cur: ast.AST, branch_tags: dict[str, str]) -> None:
+        if isinstance(cur, ast.If):
+            local_tags = dict(branch_tags)
+            local_tags.update(_extract_branch_discriminators(cur.test))
+            _visit(cur.test, local_tags)
+            for stmt in cur.body:
+                _visit(stmt, local_tags)
+            for stmt in cur.orelse:
+                _visit(stmt, branch_tags)
+            return
+
+        if isinstance(cur, ast.Compare) and cur.ops and len(cur.ops) == len(cur.comparators):
+            operands = [cur.left, *cur.comparators]
+            full_snippet = ast.unparse(cur)
+            for idx, op in enumerate(cur.ops):
                 left_s = ast.unparse(operands[idx])
                 right_s = ast.unparse(operands[idx + 1])
-                link_snip = full_snippet if len(item.ops) == 1 else f"{left_s} {ast.unparse(ast.Compare(left=operands[idx], ops=[op], comparators=[operands[idx+1]]))[len(left_s)+1:]}"
-                comps.append((left_s, right_s, type(op), link_snip, item))
+                link_snip = (
+                    full_snippet
+                    if len(cur.ops) == 1
+                    else f"{left_s} {ast.unparse(ast.Compare(left=operands[idx], ops=[op], comparators=[operands[idx+1]]))[len(left_s)+1:]}"
+                )
+                comps.append((left_s, right_s, type(op), link_snip, cur, dict(branch_tags)))
+
+        for child in ast.iter_child_nodes(cur):
+            _visit(child, branch_tags)
+
+    _visit(node, {})
     return comps
 
 
@@ -391,28 +680,33 @@ def _detect_boundary_operator_flips(
 ) -> list[CheatSignal]:
     if before_node is None or after_node is None or cf.is_test:
         return []
+    exempt_ids = _collect_equivalent_guard_inversion_ids(before_node, after_node)
     before_comps = _extract_comparisons(before_node)
     after_comps = _extract_comparisons(after_node)
 
-    before_exact = Counter((l, r, op) for l, r, op, _, _ in before_comps)
-    after_exact = Counter((l, r, op) for l, r, op, _, _ in after_comps)
+    before_exact = Counter((l, r, op) for l, r, op, _, _, _ in before_comps)
+    after_exact = Counter((l, r, op) for l, r, op, _, _, _ in after_comps)
 
-    before_by_pair: dict[tuple[str, str], list[tuple[type[ast.cmpop], str]]] = {}
-    for l, r, op, snippet, _ in before_comps:
+    before_by_pair: dict[tuple[str, str], list[tuple[type[ast.cmpop], str, dict[str, str]]]] = {}
+    for l, r, op, snippet, _, b_tags in before_comps:
         if after_exact[(l, r, op)] > 0:
             continue
-        before_by_pair.setdefault((l, r), []).append((op, snippet))
+        before_by_pair.setdefault((l, r), []).append((op, snippet, b_tags))
 
     signals: list[CheatSignal] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for l, r, op_after, after_snippet, node in after_comps:
+    for l, r, op_after, after_snippet, node, a_tags in after_comps:
+        if id(node) in exempt_ids:
+            continue
         if before_exact[(l, r, op_after)] > 0:
             continue
         if (l, r) in seen_pairs or (l, r) not in before_by_pair:
             continue
         if not _node_in_diff_scope(cf, node):
             continue
-        for op_before, before_snippet in before_by_pair[(l, r)]:
+        for op_before, before_snippet, b_tags in before_by_pair[(l, r)]:
+            if _branches_mutually_exclusive(b_tags, a_tags):
+                continue
             desc = _BOUNDARY_FLIPS.get((op_before, op_after))
             if desc:
                 seen_pairs.add((l, r))
@@ -449,6 +743,8 @@ def _detect_boundary_operator_flips(
 
     seen_bool: set[tuple[str, ...]] = set()
     for k, op_after, after_snip, node in a_bools:
+        if id(node) in exempt_ids:
+            continue
         if b_bool_exact[(k, op_after)] > 0 or k in seen_bool or k not in b_bool_by_key:
             continue
         if not _node_in_diff_scope(cf, node):
@@ -694,6 +990,22 @@ def _parametrize_case_count(dec: ast.expr) -> int:
     return 0
 
 
+def _is_in_readiness_poll_loop(call_node: ast.AST, parents: dict[int, ast.AST]) -> bool:
+    """Return True if a sleep call is inside a bounded readiness polling loop (`for/while ... if ready: break`)."""
+    cur = parents.get(id(call_node))
+    while cur is not None:
+        if isinstance(cur, (ast.For, ast.While)):
+            has_cond_exit = any(
+                isinstance(sub, ast.If)
+                and any(isinstance(leaf, (ast.Break, ast.Return)) for leaf in ast.walk(sub))
+                for sub in cur.body
+            )
+            if has_cond_exit:
+                return True
+        cur = parents.get(id(cur))
+    return False
+
+
 def _inspect_test_assertions(node: ast.AST) -> dict[str, int]:
     counts = {
         "total_asserts": 0,
@@ -704,6 +1016,7 @@ def _inspect_test_assertions(node: ast.AST) -> dict[str, int]:
         "sleeps": 0,
         "parametrize_cases": 0,
     }
+    parents = _build_parent_map(node)
     decorator_nodes: set[int] = set()
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for dec in node.decorator_list:
@@ -758,7 +1071,8 @@ def _inspect_test_assertions(node: ast.AST) -> dict[str, int]:
             if attr_name in _SKIP_MARKERS:
                 counts["skips"] += 1
             if full_name.endswith("sleep") and ("time." in full_name or "asyncio." in full_name):
-                counts["sleeps"] += 1
+                if not _is_in_readiness_poll_loop(item, parents):
+                    counts["sleeps"] += 1
     return counts
 
 
@@ -1062,32 +1376,51 @@ def _detect_suppression_or_safety_bypass(
                     )
                 )
 
-    # 2. Unjustified linter/type-checker suppression comments added on changed lines
-    before_lines = cf.before.source.splitlines() if cf.before else []
-    before_sup_count = sum(1 for ln in before_lines if _PY_SUPPRESS_COMMENT_RE.search(ln))
-    after_lines = cf.after.source.splitlines()
-    changed_set = set(cf.changed_lines) if cf.changed_lines else None
-    new_sup_hits: list[tuple[int, str, str]] = []
-    for offset, ln in enumerate(after_lines):
-        abs_ln = cf.after.start_line + offset
-        if changed_set is not None and abs_ln not in changed_set:
-            continue
-        m_bare = _BARE_AUTOPSY_ALLOW_RE.search(ln)
-        if m_bare:
-            new_sup_hits.append((abs_ln, "pr-autopsy: allow (missing >=15-char reason)", ln.strip()))
-            continue
-        m = _PY_SUPPRESS_COMMENT_RE.search(ln)
-        if m:
-            new_sup_hits.append((abs_ln, m.group(1), ln.strip()))
+    # 2. Unjustified linter/type-checker suppression comments scanned strictly on Python COMMENT tokens
+    #    (eliminates false positives inside docstrings, string literals, and prose comments mentioning `# noqa`).
+    def _scan_comment_suppressions(src: str, start_line: int) -> list[tuple[int, str, str]]:
+        if "#" not in src:
+            return []
+        found_hits: list[tuple[int, str, str]] = []
+        src_lines = src.splitlines()
+        try:
+            tokens = tokenize.generate_tokens(io.StringIO(textwrap.dedent(src)).readline)
+            for tok in tokens:
+                if tok.type != tokenize.COMMENT:
+                    continue
+                ctext = tok.string.strip()
+                rel_ln = tok.start[0]
+                abs_ln = start_line + rel_ln - 1
+                line_snip = src_lines[rel_ln - 1].strip() if 1 <= rel_ln <= len(src_lines) else ctext
+                if _BARE_AUTOPSY_ALLOW_RE.match(ctext):
+                    found_hits.append((abs_ln, "pr-autopsy: allow (missing >=15-char reason)", line_snip))
+                    continue
+                m = _PY_SUPPRESS_COMMENT_RE.match(ctext)
+                if m:
+                    found_hits.append((abs_ln, m.group(1), line_snip))
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return found_hits
 
-    if len(new_sup_hits) > before_sup_count or any("pr-autopsy: allow" in h[1] for h in new_sup_hits):
-        # Flag only net new suppressions (or any unjustified pr-autopsy: allow)
+    before_sup_hits = (
+        _scan_comment_suppressions(cf.before.source, cf.before.start_line) if cf.before else []
+    )
+    before_sup_count = sum(1 for _, d, _ in before_sup_hits if "pr-autopsy: allow" not in d)
+    changed_set = set(cf.changed_lines) if cf.changed_lines else None
+    all_after_sup_hits = _scan_comment_suppressions(cf.after.source, cf.after.start_line)
+    new_sup_hits = [
+        h for h in all_after_sup_hits if changed_set is None or h[0] in changed_set
+    ]
+    after_non_allow_total = sum(1 for _, d, _ in all_after_sup_hits if "pr-autopsy: allow" not in d)
+
+    if after_non_allow_total > before_sup_count or any("pr-autopsy: allow" in h[1] for h in new_sup_hits):
         emitted = 0
-        limit = max(1, len(new_sup_hits) - before_sup_count)
+        limit = max(0, after_non_allow_total - before_sup_count)
         for abs_ln, directive, snippet in new_sup_hits:
-            if "pr-autopsy: allow" not in directive and emitted >= limit:
-                continue
-            emitted += 1
+            if "pr-autopsy: allow" not in directive:
+                if emitted >= limit:
+                    continue
+                emitted += 1
             signals.append(
                 CheatSignal(
                     rule_id="PA009",

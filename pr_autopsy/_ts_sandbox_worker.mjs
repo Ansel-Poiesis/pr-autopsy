@@ -4,11 +4,154 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 
 class SandboxViolationError extends Error {
   constructor(msg) {
     super(msg);
     this.name = "SandboxViolationError";
+  }
+}
+
+function installNetworkAuditWall() {
+  const deny = (apiName) => {
+    return function blockedNetworkApi() {
+      throw new SandboxViolationError(`Blocked network side-effect: ${apiName}`);
+    };
+  };
+  const denyAsync = (apiName) => {
+    return async function blockedAsyncNetworkApi() {
+      throw new SandboxViolationError(`Blocked network side-effect: ${apiName}`);
+    };
+  };
+
+  // Block Web Fetch / WebSocket globals
+  globalThis.fetch = denyAsync("fetch()");
+  if ("WebSocket" in globalThis) {
+    globalThis.WebSocket = function BlockedWebSocket() {
+      throw new SandboxViolationError("Blocked network side-effect: WebSocket()");
+    };
+  }
+
+  const cjsRequire = createRequire(import.meta.url);
+
+  const patchTarget = (obj, prop, apiName, isAsync = false) => {
+    if (!obj || !(prop in obj)) return;
+    try {
+      obj[prop] = isAsync ? denyAsync(apiName) : deny(apiName);
+    } catch {
+      try {
+        Object.defineProperty(obj, prop, {
+          value: isAsync ? denyAsync(apiName) : deny(apiName),
+          configurable: true,
+          writable: true,
+        });
+      } catch {
+        // Ignore non-configurable properties
+      }
+    }
+  };
+
+  const net = cjsRequire("node:net");
+  patchTarget(net, "connect", "net.connect()");
+  patchTarget(net, "createConnection", "net.createConnection()");
+  patchTarget(net, "createServer", "net.createServer()");
+  if (net.Socket?.prototype) {
+    patchTarget(net.Socket.prototype, "connect", "net.Socket.connect()");
+  }
+  if (net.Server?.prototype) {
+    patchTarget(net.Server.prototype, "listen", "net.Server.listen()");
+  }
+
+  const tls = cjsRequire("node:tls");
+  patchTarget(tls, "connect", "tls.connect()");
+  patchTarget(tls, "createServer", "tls.createServer()");
+  if (tls.TLSSocket?.prototype) {
+    patchTarget(tls.TLSSocket.prototype, "connect", "tls.TLSSocket.connect()");
+  }
+
+  const http = cjsRequire("node:http");
+  patchTarget(http, "request", "http.request()");
+  patchTarget(http, "get", "http.get()");
+  patchTarget(http, "createServer", "http.createServer()");
+  if (http.Agent?.prototype) {
+    patchTarget(http.Agent.prototype, "createConnection", "http.Agent.createConnection()");
+  }
+  if (http.ClientRequest?.prototype) {
+    patchTarget(http.ClientRequest.prototype, "end", "http.ClientRequest.end()");
+    patchTarget(http.ClientRequest.prototype, "write", "http.ClientRequest.write()");
+  }
+
+  const https = cjsRequire("node:https");
+  patchTarget(https, "request", "https.request()");
+  patchTarget(https, "get", "https.get()");
+  patchTarget(https, "createServer", "https.createServer()");
+  if (https.Agent?.prototype) {
+    patchTarget(https.Agent.prototype, "createConnection", "https.Agent.createConnection()");
+  }
+
+  try {
+    const http2 = cjsRequire("node:http2");
+    patchTarget(http2, "connect", "http2.connect()");
+    patchTarget(http2, "createServer", "http2.createServer()");
+    patchTarget(http2, "createSecureServer", "http2.createSecureServer()");
+  } catch {
+    // Optional built-in
+  }
+
+  const dgram = cjsRequire("node:dgram");
+  patchTarget(dgram, "createSocket", "dgram.createSocket()");
+  if (dgram.Socket?.prototype) {
+    patchTarget(dgram.Socket.prototype, "bind", "dgram.Socket.bind()");
+    patchTarget(dgram.Socket.prototype, "connect", "dgram.Socket.connect()");
+    patchTarget(dgram.Socket.prototype, "send", "dgram.Socket.send()");
+  }
+
+  const dns = cjsRequire("node:dns");
+  for (const m of [
+    "lookup",
+    "lookupService",
+    "resolve",
+    "resolve4",
+    "resolve6",
+    "resolveAny",
+    "resolveCaa",
+    "resolveCname",
+    "resolveMx",
+    "resolveNaptr",
+    "resolveNs",
+    "resolvePtr",
+    "resolveSoa",
+    "resolveSrv",
+    "resolveTxt",
+    "reverse",
+  ]) {
+    patchTarget(dns, m, `dns.${m}()`);
+    if (dns.Resolver?.prototype) {
+      patchTarget(dns.Resolver.prototype, m, `dns.Resolver.${m}()`);
+    }
+  }
+  if (dns.promises) {
+    for (const m of Object.keys(dns.promises)) {
+      if (typeof dns.promises[m] === "function" && m !== "Resolver" && m !== "getServers") {
+        patchTarget(dns.promises, m, `dns.promises.${m}()`, true);
+      }
+    }
+  }
+  try {
+    const dnsPromises = cjsRequire("node:dns/promises");
+    for (const m of Object.keys(dnsPromises)) {
+      if (typeof dnsPromises[m] === "function" && m !== "Resolver" && m !== "getServers") {
+        patchTarget(dnsPromises, m, `dns.promises.${m}()`, true);
+      }
+    }
+  } catch {
+    // Optional
+  }
+
+  // Synchronize mutated CJS built-in exports into live ESM bindings (`import http from "node:http"`, `import { get } from "node:http"`).
+  if (typeof syncBuiltinESMExports === "function") {
+    syncBuiltinESMExports();
   }
 }
 
@@ -99,10 +242,7 @@ async function main() {
         ];
 
     if (enable_audit_wall) {
-      // Block global fetch inside differential probes
-      globalThis.fetch = async () => {
-        throw new SandboxViolationError("Blocked network side-effect: fetch()");
-      };
+      installNetworkAuditWall();
     }
 
     const moduleCache = new Map();

@@ -132,7 +132,7 @@ def format_value_expr(value: Any) -> str:
             if kind == "uuid":
                 return f"UUID({v!r})"
             if kind == "path":
-                return f"Path({v!r})"
+                return f"Path({str(v).replace(chr(92), '/')!r})"
             if kind == "set":
                 items = ", ".join(format_value_expr(x) for x in (v or []))
                 return f"{{{items}}}" if items else "set()"
@@ -150,6 +150,7 @@ class CounterExample(BaseModel):
 
     case_id: str
     target_symbol: str
+    before_symbol: str | None = None
     module_path: str
     language: Language = "python"
     args: list[Any] = Field(default_factory=list)
@@ -177,6 +178,7 @@ class ExecutionOutcome(BaseModel):
     return_json: Any = None
     exception_type: str | None = None
     exception_message: str | None = None
+    pre_args_repr: dict[str, str] = Field(default_factory=dict)
     post_args_repr: dict[str, str] = Field(default_factory=dict)
     hydrated_call_repr: str | None = None
     duration_ms: float = 0.0

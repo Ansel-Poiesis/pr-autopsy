@@ -8,6 +8,8 @@ import io
 import re
 import subprocess
 import tempfile
+import textwrap
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,33 @@ _SKIP_FILENAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml",
 _MAX_ASSET_BYTES = 512 * 1024  # Skip >512 KB generated/lock/binary blobs during Git snapshot materialization
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIRECTIVE_COMMENT_RE = re.compile(
+    r"^\s*#\s*(?:type:\s*ignore\b|noqa\b|pylint:\s*disable\b|nosec\b|pragma:\s*no\s+cover\b|pr-autopsy:\s*allow\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_directive_comments(source: str) -> list[str]:
+    """Extract only real Python COMMENT tokens starting with checker/autopsy directives."""
+    if "#" not in source:
+        return []
+    found: list[str] = []
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(textwrap.dedent(source)).readline)
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT and _DIRECTIVE_COMMENT_RE.match(tok.string):
+                found.append(tok.string.strip())
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return found
+
+
+def _has_suppression_comment_delta(before_source: str, after_source: str) -> bool:
+    if before_source == after_source:
+        return False
+    if "#" not in before_source and "#" not in after_source:
+        return False
+    return _extract_directive_comments(before_source) != _extract_directive_comments(after_source)
 
 
 def is_test_path(rel_path: str) -> bool:
@@ -116,9 +145,30 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
     return changed_by_file
 
 
+_PARAM_WRAPPER_CALLS = frozenset({"Option", "Argument", "Query", "Path", "Header", "Cookie", "Body"})
+
+
 def _safe_literal(node: ast.AST | None) -> tuple[bool, Any]:
     if node is None:
         return False, None
+    # Unwrap Typer/FastAPI/Click `Option(default, ...)` / `Argument(default, ...)`
+    if isinstance(node, ast.Call):
+        fn_name = ""
+        if isinstance(node.func, ast.Attribute):
+            fn_name = node.func.attr
+        elif isinstance(node.func, ast.Name):
+            fn_name = node.func.id
+        if fn_name in _PARAM_WRAPPER_CALLS:
+            default_arg: ast.AST | None = node.args[0] if node.args else None
+            if default_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "default":
+                        default_arg = kw.value
+                        break
+            if default_arg is not None:
+                if isinstance(default_arg, ast.Constant) and default_arg.value is Ellipsis:
+                    return False, None
+                node = default_arg
     try:
         return True, ast.literal_eval(node)
     except Exception:
@@ -512,7 +562,10 @@ def parse_directory_pair(
         for qualname in common_qualnames:
             b_snap = before_funcs[qualname]
             a_snap = after_funcs[qualname]
-            if _normalize_ast_dump(b_snap.source) == _normalize_ast_dump(a_snap.source):
+            if (
+                _normalize_ast_dump(b_snap.source) == _normalize_ast_dump(a_snap.source)
+                and not _has_suppression_comment_delta(b_snap.source, a_snap.source)
+            ):
                 continue
             fn_lines = sorted(
                 ln for ln in file_changed_lines if a_snap.start_line <= ln <= a_snap.end_line
@@ -636,10 +689,16 @@ def _materialize_git_ref_batch(
     changed_norm = {p.replace("\\", "/") for p in (changed_paths or set())}
     changed_py_roots = {Path(p).parts[0] for p in changed_norm if p.endswith(".py") and Path(p).parts}
     changed_ts_dirs = {Path(p).parent.as_posix() for p in changed_norm if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}}
+    changed_ts_roots = {Path(p).parts[0] for p in changed_norm if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} and Path(p).parts}
     has_py_changes = any(p.endswith(".py") for p in changed_norm)
+    has_ts_changes = bool(changed_ts_dirs)
 
-    selected: list[tuple[str, Path]] = []
+    # First pass: collect eligible records and count total repo .py/.ts files so medium repos
+    # materialize sibling packages (e.g. `app/` importing `engine/`) while huge monorepos stay scoped.
+    raw_entries: list[tuple[str, str, Path]] = []
     dest_resolved = dest_dir.resolve()
+    total_py_blobs = 0
+    total_ts_blobs = 0
     for rec in ls_proc.stdout.split(b"\x00"):
         if not rec or b"\t" not in rec:
             continue
@@ -663,15 +722,33 @@ def _materialize_git_ref_batch(
             continue
         if rel.name.lower() in _SKIP_FILENAMES:
             continue
+        suf = rel.suffix.lower()
+        if suf == ".py":
+            total_py_blobs += 1
+        elif suf in {".ts", ".js", ".mjs", ".cjs"}:
+            total_ts_blobs += 1
+        raw_entries.append((oid, rel_str, rel))
 
+    materialize_all_py = has_py_changes and total_py_blobs <= 1500
+    materialize_all_ts = has_ts_changes and total_ts_blobs <= 800
+
+    selected: list[tuple[str, Path]] = []
+    for oid, rel_str, rel in raw_entries:
         is_root_cfg = len(rel.parts) == 1 and rel.name in {".pr-autopsy.toml", "package.json", "tsconfig.json"}
         is_changed = rel_str in changed_norm
         is_needed_py = has_py_changes and rel.suffix.lower() == ".py" and (
-            not changed_py_roots or len(rel.parts) == 1 or rel.parts[0] in changed_py_roots
+            materialize_all_py
+            or not changed_py_roots
+            or len(rel.parts) == 1
+            or rel.parts[0] in changed_py_roots
         )
         is_sibling_ts = (
             rel.suffix.lower() in {".ts", ".js", ".mjs", ".cjs"}
-            and rel.parent.as_posix() in changed_ts_dirs
+            and (
+                materialize_all_ts
+                or rel.parent.as_posix() in changed_ts_dirs
+                or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
+            )
         )
         if not (is_changed or is_root_cfg or is_needed_py or is_sibling_ts):
             continue
@@ -727,15 +804,25 @@ def _materialize_worktree_snapshot(
         for p in changed_norm
         if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
     }
+    changed_ts_roots = {
+        Path(p).parts[0]
+        for p in changed_norm
+        if Path(p).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} and Path(p).parts
+    }
     has_py_changes = any(p.endswith(".py") for p in changed_norm)
+    has_ts_changes = bool(changed_ts_dirs)
     dest_resolved = dest_dir.resolve()
     repo_resolved = repo_dir.resolve()
 
     # Collect tracked + untracked-non-ignored paths via `git ls-files`
     ls_out = _git_output(repo_resolved, ["ls-files", "-co", "--exclude-standard"])
-    candidates = {ln.strip().replace("\\", "/") for ln in ls_out.splitlines() if ln.strip()} | changed_norm
+    candidates = sorted({ln.strip().replace("\\", "/") for ln in ls_out.splitlines() if ln.strip()} | changed_norm)
+    total_py = sum(1 for p in candidates if p.endswith(".py"))
+    total_ts = sum(1 for p in candidates if Path(p).suffix.lower() in {".ts", ".js", ".mjs", ".cjs"})
+    materialize_all_py = has_py_changes and total_py <= 1500
+    materialize_all_ts = has_ts_changes and total_ts <= 800
 
-    for rel_str in sorted(candidates):
+    for rel_str in candidates:
         rel = Path(rel_str)
         if rel.is_absolute() or ".." in rel.parts:
             continue
@@ -753,11 +840,18 @@ def _materialize_worktree_snapshot(
         is_root_cfg = len(rel.parts) == 1 and rel.name in {".pr-autopsy.toml", "package.json", "tsconfig.json"}
         is_changed = rel_str in changed_norm
         is_needed_py = has_py_changes and rel.suffix.lower() == ".py" and (
-            not changed_py_roots or len(rel.parts) == 1 or rel.parts[0] in changed_py_roots
+            materialize_all_py
+            or not changed_py_roots
+            or len(rel.parts) == 1
+            or rel.parts[0] in changed_py_roots
         )
         is_sibling_ts = (
             rel.suffix.lower() in {".ts", ".js", ".mjs", ".cjs"}
-            and rel.parent.as_posix() in changed_ts_dirs
+            and (
+                materialize_all_ts
+                or rel.parent.as_posix() in changed_ts_dirs
+                or (len(rel.parts) >= 2 and rel.parts[0] in changed_ts_roots)
+            )
         )
         if not (is_changed or is_root_cfg or is_needed_py or is_sibling_ts):
             continue

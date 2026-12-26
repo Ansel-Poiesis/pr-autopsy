@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, TextIO
 
 from pr_autopsy.engine import inspect_directories, inspect_git_repo
@@ -80,8 +80,28 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _validate_virtual_filename(raw: Any) -> Path:
+    """Validate snippet virtual filename: reject absolute paths, drive prefixes, and `..` traversal."""
+    text = str(raw if raw is not None else "snippet.py").strip()
+    if not text or "\x00" in text:
+        raise ValueError("Invalid filename: must be a non-empty relative path.")
+    if text.startswith(("/", "\\")) or ":" in text:
+        raise ValueError(f"Invalid filename {text!r}: absolute paths and drive prefixes are not allowed.")
+    if Path(text).is_absolute() or PureWindowsPath(text).is_absolute() or PurePosixPath(text).is_absolute():
+        raise ValueError(f"Invalid filename {text!r}: absolute paths are not allowed.")
+    norm_posix = text.replace("\\", "/")
+    parts = [p for p in PurePosixPath(norm_posix).parts if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Invalid filename {text!r}: path traversal ('..') is not allowed.")
+    return Path(*parts)
+
+
 def _compact_report(report, max_signals: int = 20) -> dict[str, Any]:
-    divergent = [d for d in report.execution_deltas if d.diverged]
+    divergent = (
+        [d for card in report.cards for d in card.divergent_deltas]
+        if report.cards
+        else [d for d in report.execution_deltas if d.diverged]
+    )
     return {
         "verdict": report.verdict,
         "silent_lie_score": report.silent_lie_score,
@@ -173,19 +193,28 @@ class PRAutopsyMCPServer:
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         max_signals = int(args.get("max_signals", 20))
         if name == "pr_autopsy_inspect_dirs":
+            b_dir = Path(str(args["before_dir"]))
+            a_dir = Path(str(args["after_dir"]))
+            if not b_dir.is_dir():
+                raise FileNotFoundError(f"before_dir does not exist or is not a directory: {b_dir}")
+            if not a_dir.is_dir():
+                raise FileNotFoundError(f"after_dir does not exist or is not a directory: {a_dir}")
             inv_path = Path(args["invariants_path"]) if args.get("invariants_path") else None
             report = inspect_directories(
-                Path(str(args["before_dir"])),
-                Path(str(args["after_dir"])),
+                b_dir,
+                a_dir,
                 invariants_path=inv_path,
                 max_cases_per_fn=int(args.get("max_cases", 12)),
             )
             return _compact_report(report, max_signals=max_signals)
 
         if name == "pr_autopsy_inspect_git":
+            repo_dir = Path(str(args["repo_dir"]))
+            if not repo_dir.is_dir():
+                raise FileNotFoundError(f"repo_dir does not exist or is not a directory: {repo_dir}")
             inv_path = Path(args["invariants_path"]) if args.get("invariants_path") else None
             report = inspect_git_repo(
-                Path(str(args["repo_dir"])),
+                repo_dir,
                 base_ref=str(args.get("base_ref", "HEAD~1")),
                 head_ref=str(args.get("head_ref", "HEAD")),
                 invariants_path=inv_path,
@@ -194,19 +223,24 @@ class PRAutopsyMCPServer:
             return _compact_report(report, max_signals=max_signals)
 
         if name == "pr_autopsy_interrogate_snippet":
-            raw_name = Path(str(args.get("filename", "snippet.py"))).name
-            filename = raw_name if raw_name and raw_name not in {".", ".."} else "snippet.py"
+            rel_path = _validate_virtual_filename(args.get("filename", "snippet.py"))
             with tempfile.TemporaryDirectory(prefix="pr_autopsy_snip_") as tmp:
                 b_dir = Path(tmp) / "before"
                 a_dir = Path(tmp) / "after"
                 b_dir.mkdir()
                 a_dir.mkdir()
-                (b_dir / filename).write_text(str(args["before_code"]), encoding="utf-8")
-                (a_dir / filename).write_text(str(args["after_code"]), encoding="utf-8")
+                b_file = (b_dir / rel_path).resolve()
+                a_file = (a_dir / rel_path).resolve()
+                b_file.relative_to(b_dir.resolve())
+                a_file.relative_to(a_dir.resolve())
+                b_file.parent.mkdir(parents=True, exist_ok=True)
+                a_file.parent.mkdir(parents=True, exist_ok=True)
+                b_file.write_text(str(args["before_code"]), encoding="utf-8")
+                a_file.write_text(str(args["after_code"]), encoding="utf-8")
                 report = inspect_directories(
                     b_dir,
                     a_dir,
-                    target_name=filename,
+                    target_name=rel_path.as_posix(),
                     max_cases_per_fn=int(args.get("max_cases", 10)),
                 )
                 return _compact_report(report, max_signals=max_signals)

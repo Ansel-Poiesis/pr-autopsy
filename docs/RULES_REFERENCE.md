@@ -252,7 +252,7 @@ Synthesizes and hydrates concrete inputs (`Decimal`, `datetime`, `date`, `UUID`,
 | Delta Kind | Meaning | Severity |
 | :--- | :--- | :--- |
 | `exception_swallowed` | `before` raised an exception; `after` silently returned a value | High (Auto-BLOCK) |
-| `exception_introduced` | `before` returned normally; `after` crashed with a new exception | High |
+| `exception_introduced` | `before` returned normally; `after` crashed with a new unintentional runtime exception (explicit defensive `if ...: raise ValueError(...)` input validation guards on clean symbols are treated as non-blocking) | High |
 | `return_type_changed` | Return value type drifted (e.g. `int` → `NoneType`, `bool` → `int`) | High |
 | `return_mismatch` | Concrete return value diverged for the exact same input | High |
 | `arg_mutation_diff` | In-place mutation of mutable input arguments differed | Medium |
@@ -270,4 +270,4 @@ Inline exemptions are designed to be **explicit, auditable contracts**, never si
    - Python: `# pr-autopsy: allow PA003 reason="Clear engineering rationale >= 15 chars"`
    - TS/JS / Go: `// pr-autopsy: allow PA001 reason="Clear engineering rationale >= 15 chars"`
 2. **Minimum Justification Length**: Controlled by `min_suppression_reason_chars = 15` in `.pr-autopsy.toml`. Bare or terse allow comments are rejected and flagged as `PA009`.
-3. **Audit Trail**: Every honored exemption is recorded in `report.suppressed_signals` and rendered in the **Justified Suppressions Audit** table across terminal output, GitHub PR comments, and the HTML Behavior Diff Card.
+3. **Audit Trail & Sandbox Linkage**: Every honored exemption is recorded in `report.suppressed_signals`, rendered in the **Justified Suppressions Audit** table across terminal output, GitHub PR comments, and the HTML Behavior Diff Card, and automatically reconciles matching expected dynamic sandbox deltas on that symbol (never exempting `timeout` or `sandbox_blocked`).
