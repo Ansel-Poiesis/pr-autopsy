@@ -1189,24 +1189,6 @@ def render_benchmark_terminal(results: dict[str, Any], console: Console | None =
             )
         out.print(t_g3)
 
-    if results.get("gen3_scenarios"):
-        lines.extend(
-            [
-                "",
-                f"## 3. Gen-3 v3.0 Flagship Suite ({s.get('gen3_passed', 0)}/{s.get('gen3_total', 0)} PASS)",
-                "",
-                "| Scenario | Category | Verdict | Score | Rules | Div / Ghost | Pass? |",
-                "| --- | --- | --- | ---: | --- | ---: | --- |",
-            ]
-        )
-        for r in results["gen3_scenarios"]:
-            lines.append(
-                f"| `{r['scenario_id']}` | {r['category']} | **{r['verdict']}** | {r['score']} | "
-                f"`{', '.join(r.get('rules_found') or []) or '-'}` | "
-                f"{r.get('diverged_count', 0)}/{r.get('ghost_failures_count', 0)} | "
-                f"{'YES' if r.get('passed') else 'NO'} |"
-            )
-
     if results["real_git_commits"]:
         t_git = Table(
             title=(
@@ -1303,14 +1285,14 @@ def render_benchmark_markdown(results: dict[str, Any]) -> str:
                 f"| `{r['scenario_id']}` | {r['category']} | **{r['verdict']}** | {r['score']} | "
                 f"`{', '.join(r.get('rules_found') or []) or '-'}` | "
                 f"{r.get('diverged_count', 0)}/{r.get('ghost_failures_count', 0)} | "
-                f"{'YES' if r.get('passed') else 'NO'} |"
+                f"{'YES' if r.get('gen3_passed') else 'NO'} |"
             )
 
     if results["real_git_commits"]:
         lines.extend(
             [
                 "",
-                "## 3. Real-World Local Git Commit Audit",
+                "## 4. Real-World Local Git Commit Audit",
                 "",
                 "| Repository | Commit | Subject | Verdict | Static Rules | Sandbox Div | Latency |",
                 "| --- | --- | --- | --- | --- | ---: | ---: |",
