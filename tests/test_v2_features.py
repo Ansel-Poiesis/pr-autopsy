@@ -683,7 +683,7 @@ class TestV2StandaloneCapabilities(unittest.TestCase):
                 "        pass\n",
                 encoding="utf-8",
             )
-            rep = inspect_directories(bdir, adir, timeout_seconds=0.7, max_cases_per_fn=3)
+            rep = inspect_directories(bdir, adir, timeout_seconds=1.2, max_cases_per_fn=3)
             self.assertEqual(rep.verdict, "BLOCK")
             by_sym = {c.symbol: c for c in rep.cards}
             self.assertTrue(

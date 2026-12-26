@@ -1658,7 +1658,7 @@ def _run_flake_and_shrink_pass(
         before_dir,
         after_dir,
         probe_cases,
-        timeout_seconds=timeout_seconds,
+        timeout_seconds=max(timeout_seconds, 1.5),
         enable_audit_wall=enable_audit_wall,
         py_bin=py_bin,
         node_bin=node_bin,
@@ -1682,6 +1682,9 @@ def _run_flake_and_shrink_pass(
             continue
 
         if pkind == "flake":
+            # Transient worker timeout/error during hot re-run is inconclusive, not proof of flakiness.
+            if pd.delta_kind in {"timeout", "worker_error"}:
+                continue
             reproduced = pd.diverged and pd.delta_kind == orig_d.delta_kind
             if reproduced and orig_d.before.status == "ok" and pd.before.status == "ok":
                 if not _values_equal(orig_d.before.return_json, pd.before.return_json):

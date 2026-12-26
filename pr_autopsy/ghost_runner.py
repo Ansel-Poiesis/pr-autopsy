@@ -1547,10 +1547,39 @@ if (typeof syncBuiltinESMExports === 'function') {
 
 
 @lru_cache(maxsize=8)
-def _node_supports_permission(node_executable: str) -> bool:
-    """Return True if the Node binary supports `--permission` and `--test-isolation=none` (Node >= 22.13 / 24+)."""
+def _node_ghost_capabilities(node_executable: str) -> tuple[str | None, str | None, bool]:
+    """Probe exact Node.js CLI flags from `node --help` / `--version`.
+
+    Returns `(perm_flag, isolation_flag, needs_experimental_strip_types)`:
+    - `perm_flag`: `"--permission"` (Node >=22.13/24) or `"--experimental-permission"` (Node 20-22.12) or `None`
+    - `isolation_flag`: `"--test-isolation=none"` (Node >=24) or `"--experimental-test-isolation=none"` (Node 22.8+) or `None`
+    - `needs_experimental_strip_types`: True on Node 22.6-22.17 where TS stripping requires `--experimental-strip-types`
+    """
+    perm_flag: str | None = None
+    iso_flag: str | None = None
+    needs_strip = False
     try:
-        proc = subprocess.run(
+        help_proc = subprocess.run(
+            [node_executable, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+        help_txt = (help_proc.stdout or "") + "\n" + (help_proc.stderr or "")
+        if re.search(r"(?:^|[\s,])--permission\b", help_txt):
+            perm_flag = "--permission"
+        elif re.search(r"(?:^|[\s,])--experimental-permission\b", help_txt):
+            perm_flag = "--experimental-permission"
+
+        if re.search(r"(?:^|[\s,])--test-isolation\b", help_txt):
+            iso_flag = "--test-isolation=none"
+        elif re.search(r"(?:^|[\s,])--experimental-test-isolation\b", help_txt):
+            iso_flag = "--experimental-test-isolation=none"
+
+        ver_proc = subprocess.run(
             [node_executable, "--version"],
             capture_output=True,
             text=True,
@@ -1559,13 +1588,20 @@ def _node_supports_permission(node_executable: str) -> bool:
             timeout=5.0,
             check=False,
         )
-        ver = proc.stdout.strip().lstrip("v")
+        ver = (ver_proc.stdout or "").strip().lstrip("v")
         parts = [int(p) for p in ver.split(".")[:2] if p.isdigit()]
-        if len(parts) >= 2 and (parts[0] > 22 or (parts[0] == 22 and parts[1] >= 13)):
-            return True
+        if len(parts) >= 2 and parts[0] == 22 and 6 <= parts[1] < 18:
+            needs_strip = True
     except Exception:
         pass
-    return False
+    return perm_flag, iso_flag, needs_strip
+
+
+@lru_cache(maxsize=8)
+def _node_supports_permission(node_executable: str) -> bool:
+    """Return True if the Node binary supports both permission mode and single-process test isolation."""
+    perm_flag, iso_flag, _ = _node_ghost_capabilities(node_executable)
+    return bool(perm_flag and iso_flag)
 
 _NODE_REPORTER_SOURCE = f"""\
 export default async function* ghostReporter(source) {{
@@ -1685,12 +1721,14 @@ def _run_node_snapshot(
         else (fallback_node_modules_dir if fallback_node_modules_dir and fallback_node_modules_dir.is_dir() else None)
     )
     env = _isolated_test_env(node_modules_dir=eff_node_modules)
-    use_perm = _node_supports_permission(node_executable)
+    perm_flag, iso_flag, needs_strip = _node_ghost_capabilities(node_executable)
+    use_perm = bool(perm_flag and iso_flag)
+    has_ts = any(Path(rel).suffix.lower() in {".ts", ".mts", ".cts"} for rel in existing_rels)
 
     def _build_node_cmd(extra_test_flags: list[str]) -> list[str]:
         parts = [node_executable]
-        if use_perm:
-            parts.append("--permission")
+        if use_perm and perm_flag and iso_flag:
+            parts.append(perm_flag)
             parts.append(f"--allow-fs-read={resolved_root}")
             if reporter_path is not None:
                 parts.append(f"--allow-fs-read={reporter_path.resolve()}")
@@ -1699,7 +1737,9 @@ def _run_node_snapshot(
             if eff_node_modules is not None:
                 parts.append(f"--allow-fs-read={eff_node_modules.resolve()}")
             # Never grant --allow-fs-write, --allow-child-process, or --allow-worker!
-            parts.append("--test-isolation=none")
+            parts.append(iso_flag)
+        if needs_strip and has_ts:
+            parts.append("--experimental-strip-types")
         if preload_url:
             parts.append(f"--import={preload_url}")
         parts.append("--test")

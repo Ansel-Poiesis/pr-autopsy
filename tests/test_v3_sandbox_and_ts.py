@@ -85,6 +85,9 @@ def _run_ts_worker_raw(
     with_permission: bool = False,
     allow_fs_read: list[Path] | None = None,
 ) -> dict[str, Any]:
+    norm_payload = dict(payload)
+    if norm_payload.get("root_dir"):
+        norm_payload["root_dir"] = str(Path(str(norm_payload["root_dir"])).resolve())
     ver = _node_version_tuple(node_bin)
     cmd = [node_bin]
     if with_permission and ver >= (20, 0):
@@ -97,7 +100,7 @@ def _run_ts_worker_raw(
     cmd.append(str(TS_WORKER))
     proc = subprocess.run(
         cmd,
-        input=json.dumps(payload, ensure_ascii=False),
+        input=json.dumps(norm_payload, ensure_ascii=False),
         capture_output=True,
         text=True,
         encoding="utf-8",
